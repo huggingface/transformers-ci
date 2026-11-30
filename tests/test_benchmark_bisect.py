@@ -362,6 +362,30 @@ def test_pr_bench_runs_the_uncompiled_daily_scenarios(pr_service):
     assert submit_pr("12; rm") == (400, {"error": "invalid_request"})
 
 
+def test_a_compile_pr_bench_adds_the_compiled_daily_scenarios(pr_service):
+    h = Handler("/benchmarks/pr-bench", {"pr": 123, "compile": True})
+    assert bisect.handle(h, "POST") and h.reply[0] == 201
+    job = bisect.store().get(h.reply[1]["id"])
+    assert job["compiled"] is True
+    assert [s["series"] for s in job["scenarios"]] == ["gemma-fa2", "gemma-compiled"]
+    assert job["scenarios"][1]["scenario"] == COMPILED["bisect"]["config"]
+
+
+def test_a_pr_bench_never_takes_a_scenario_the_worker_cannot_match(
+    pr_service, monkeypatch
+):
+    cb = {**SERIES, "key": "gemma-cb", "scenario": "cb",
+          "bisect": {"bench_args": "-b 1", "config": {"attn_implementation": "sdpa", "continuous_batching": True}}}  # fmt: skip
+    monkeypatch.setattr(
+        bisect, "snapshot", lambda: {"pages": {"main.html": {"series": [cb, COMPILED]}}}
+    )
+    assert submit_pr() == (503, {"error": "no_pr_bench_scenarios"})
+    h = Handler("/benchmarks/pr-bench", {"pr": 123, "compile": True})
+    bisect.handle(h, "POST")
+    job = bisect.store().get(h.reply[1]["id"])
+    assert [s["series"] for s in job["scenarios"]] == ["gemma-compiled"]
+
+
 def test_pr_bench_reports_one_step_per_scenario_and_links_the_results(pr_service):
     _, reply = submit_pr()
     claim = Handler("/benchmarks/bisect/next", auth="Bearer worker-secret")
@@ -408,6 +432,9 @@ def test_slack_bench_queues_for_the_linked_login(pr_service):
     assert "already has a bench" in slack_commands.bench(
         "123", "member", "https://dash"
     )
+    reply = slack_commands.bench("124 compile", "member", "https://dash")
+    assert "2 daily scenarios, compiled included" in reply
+    assert bisect.store().recent()[0]["compiled"] is True
 
 
 def test_a_running_bisect_turns_the_button_into_a_link_to_its_page(service):
@@ -687,6 +714,9 @@ def test_slack_bench_names_a_box(two_boxes):
     )
     assert "No bench box named `tiny`" in slack_commands.bench(
         "124 tiny", "member", "https://dash"
+    )
+    assert "on g5.4xlarge" in slack_commands.bench(
+        "125 small compile", "member", "https://dash"
     )
 
 
