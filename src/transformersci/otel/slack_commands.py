@@ -93,11 +93,13 @@ def queue(
         and parts[0] in {"pr", "rerun", "investigate", "bench", "bench-pr"}
         and re.fullmatch(r"[1-9][0-9]{0,9}", parts[1])
     ) or (
-        # bench <PR> <box>: a bench box other than the default
-        len(parts) == 3
+        # bench <PR> [<box>] [compile]: a bench box other than the default, the compiled scenarios too
+        3 <= len(parts) <= 4
         and parts[0] in {"bench", "bench-pr"}
         and re.fullmatch(r"[1-9][0-9]{0,9}", parts[1])
-        and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", parts[2])
+        and all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", p) for p in parts[2:])
+        and parts[2:].count("compile") <= 1
+        and (len(parts) == 3 or "compile" in parts[2:])
     ):
         operation, pr = parts[0], " ".join(parts[1:])
         operation = "bench" if operation == "bench-pr" else operation
@@ -296,14 +298,17 @@ def execute(
 
 
 def bench(argument, actor, dashboard):
-    """Queue a PR bench (tperf ab of the PR against main on a bench box) for a linked member: "<PR> [box]"."""
+    """Queue a PR bench (tperf ab of the PR against main on a bench box) for a linked member: "<PR> [box] [compile]"
+    ("compile" adds the compiled daily scenarios)."""
     from transformersci.benchmarks import bisect
 
     if not bisect.enabled():
         return "PR benches are not enabled on this dashboard."
-    pr, _, box = str(argument).partition(" ")
+    pr, *rest = str(argument).split()
+    compiled = "compile" in rest
+    box = next((t for t in rest if t != "compile"), "")
     try:
-        job = bisect.submit_pr(pr, {"login": actor}, box or None)
+        job = bisect.submit_pr(pr, {"login": actor}, box or None, compiled)
     except bisect.Error as exc:
         reasons = {
             "pr_already_queued": f"PR #{pr} already has a bench queued or running.",
@@ -317,7 +322,8 @@ def bench(argument, actor, dashboard):
         }
         return "Bench refused: " + reasons.get(exc.error, exc.error)
     return (
-        f"PR bench queued for #{pr} on {bisect.box_label(job)} ({len(job['scenarios'])} daily scenarios against main). "
+        f"PR bench queued for #{pr} on {bisect.box_label(job)} ({len(job['scenarios'])} daily scenarios"
+        f"{', compiled included' if compiled else ''} against main). "
         f"Results: <{dashboard}{bisect.job_path(job)}|job page>; progress in #transformers-benchmark."
     )
 

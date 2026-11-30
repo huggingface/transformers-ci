@@ -16,8 +16,8 @@ PR benches share the queue and the worker: `tperf ab` of a transformers PR's hea
 on the uncompiled daily scenarios (one step per scenario). Asked for from `tperf bench <PR>` (a CLI token with
 bench:submit), `@askserge bench <PR>` in Slack (a linked GitHub account), or a browser session:
 
-  POST /benchmarks/pr-bench               {"pr": <number>}; the head commit is read from GitHub, the scenarios from
-                                          the snapshot
+  POST /benchmarks/pr-bench               {"pr": <number>, "compile": true?}; the head commit is read from GitHub,
+                                          the scenarios from the snapshot (uncompiled; "compile" adds the compiled ones)
   GET  /benchmarks/pr-bench/<id>          one PR bench (?format=json for JSON)
 
   GET  /benchmarks/queue                  members only (a dashboard session): per bench box, the running job and
@@ -400,9 +400,18 @@ def build_job(snapshot: dict, series_key: str, good: str, bad: str) -> dict:
     }
 
 
-def pr_scenarios(snapshot: dict, box: dict | None = None) -> list[dict]:
+def pr_scenarios(
+    snapshot: dict, box: dict | None = None, compiled: bool = False
+) -> list[dict]:
     """The daily scenarios a PR bench runs: every daily series the worker can rerun, uncompiled, of the box's own
-    daily run (the default box's when the box has none yet)."""
+    daily run (the default box's when the box has none yet). With compiled, the box's torch.compile series too (a
+    change to a compiled-only path, e.g. CUDA graphs, is invisible uncompiled); they cost a compile per side and
+    round, so they are asked for."""
+    allowed = (
+        {"attn_implementation", "compile_kwargs"}
+        if compiled
+        else {"attn_implementation"}
+    )
     page = snapshot.get("pages", {}).get("main.html") or {}
     every = page.get("series", [])
     box = box or default_box()
@@ -412,7 +421,11 @@ def pr_scenarios(snapshot: dict, box: dict | None = None) -> list[dict]:
     seen = set()
     for s in own or fallback:
         spec = s.get("bisect")
-        if not spec or set(spec["config"]) != {"attn_implementation"}:
+        if (
+            not spec
+            or "attn_implementation" not in spec["config"]
+            or not set(spec["config"]) <= allowed
+        ):
             continue
         if (s["model"], s["scenario"]) in seen:
             continue
@@ -456,7 +469,13 @@ def pull_request(pr: str) -> dict:
     return {"head": head, "title": str(pull.get("title", ""))[:200]}
 
 
-def build_pr_job(snapshot: dict, pr: str, pull: dict, box: dict | None = None) -> dict:
+def build_pr_job(
+    snapshot: dict,
+    pr: str,
+    pull: dict,
+    box: dict | None = None,
+    compiled: bool = False,
+) -> dict:
     box = box or default_box()
     return {
         "kind": "pr",
@@ -465,18 +484,22 @@ def build_pr_job(snapshot: dict, pr: str, pull: dict, box: dict | None = None) -
         "pr": int(pr),
         "title": pull["title"],
         "head": pull["head"],
-        "scenarios": pr_scenarios(snapshot, box),
+        "scenarios": pr_scenarios(snapshot, box, compiled),
+        "compiled": compiled,
         "metric": "e2e",
         "rounds": PR_ROUNDS,
     }
 
 
-def submit_pr(pr: str, user: dict, box: str | None = None) -> dict:
-    """Queue a PR bench for a member (browser, CLI token, or Slack's linked GitHub login), on a box (the default)."""
+def submit_pr(
+    pr: str, user: dict, box: str | None = None, compiled: bool = False
+) -> dict:
+    """Queue a PR bench for a member (browser, CLI token, or Slack's linked GitHub login), on a box (the default),
+    with the compiled daily scenarios too when asked."""
     if not PR.fullmatch(str(pr)):
         raise Error(400, "invalid_request")
     target = find_box(box)
-    job = build_pr_job(snapshot(), str(pr), pull_request(str(pr)), target)
+    job = build_pr_job(snapshot(), str(pr), pull_request(str(pr)), target, compiled)
     still_member(user)
     db = store()
     created = db.create(job, user["login"], user.get("user_id", 0))
@@ -813,7 +836,10 @@ def handle_pr(handler, method: str, tail: str, query: str) -> None:
             user = requester(handler)
             data = body(handler, 1024)
             created = submit_pr(
-                str(data.get("pr", "")), user, str(data.get("box") or "") or None
+                str(data.get("pr", "")),
+                user,
+                str(data.get("box") or "") or None,
+                data.get("compile") is True,
             )
             handler._reply_json(201, {"id": created["id"], "url": job_path(created)})
         elif method == "GET" and ID.fullmatch(tail):
