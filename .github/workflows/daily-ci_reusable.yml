@@ -69,6 +69,8 @@ on:
 
 env:
   HF_HOME: /mnt/cache
+  # Keep the `datasets` Arrow files on the local (ephemeral) disk instead of the shared cache: they are small and quick to rebuild.
+  HF_DATASETS_CACHE: /tmp/hf_datasets_cache
   TRANSFORMERS_IS_CI: yes
   OMP_NUM_THREADS: 8
   MKL_NUM_THREADS: 8
