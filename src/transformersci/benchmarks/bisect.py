@@ -852,18 +852,28 @@ def slack(job: dict, text: str, *, thread: bool = True) -> str | None:
         return None
 
 
+def requester_mention(job: dict) -> str:
+    """The requester as a Slack mention when their GitHub login is linked to a Slack account, else the login."""
+    from transformersci.otel import slack_accounts
+
+    try:
+        return slack_accounts.mention(job["requester"])
+    except Exception:  # noqa: BLE001 -- a lookup failure must not stop the announcement
+        return job["requester"]
+
+
 def announce(db: Store, job: dict) -> None:
     if job.get("kind") == "pr":
         text = (
             f"*PR bench: <https://github.com/{REPO}/pull/{job['pr']}|#{job['pr']}> {job['title']}*, "
-            f"requested by {job['requester']}\n`{job['head'][:10]}` against its merge-base with main, "
+            f"requested by {requester_mention(job)}\n`{job['head'][:10]}` against its merge-base with main, "
             f"{scenarios_text(job)} on {box_label(job)} · <{job_url(job)}|job page>"
         )
         if ts := slack(job, text, thread=False):
             db.set_slack_ts(job["id"], ts)
         return
     text = (
-        f"*Bisect: {job['model']} · {job['scenario_label']} · {job['gpu']}*, requested by {job['requester']}\n"
+        f"*Bisect: {job['model']} · {job['scenario_label']} · {job['gpu']}*, requested by {requester_mention(job)}\n"
         f"{job['good_date']} → {job['bad_date']}: e2e {job['expected']:+.2f}% "
         f"(`{job['good'][:10]}`..`{job['bad'][:10]}`) on {box_label(job)} · <{job_url(job)}|job page>"
     )

@@ -223,3 +223,18 @@ def test_signed_action_routes_link_confirmation(configured, monkeypatch):
     )
     assert replies[0][0] == 200
     assert links.lookup("T1:U1") == "octocat"
+
+
+def test_mention_names_the_linked_slack_account(configured, monkeypatch):
+    import time
+
+    assert links.mention("vasqu") == "vasqu"  # not linked: the login
+    with slack_commands.connect() as db:
+        links.init(db)
+        db.execute(
+            "INSERT INTO slack_accounts(owner, team, github_id, login, created) VALUES (?,?,?,?,?)",
+            ("T1:U08Q42K8MGW", "T1", 7, "vasqu", time.time()),
+        )
+    assert links.mention("Vasqu") == "<@U08Q42K8MGW>"
+    monkeypatch.setenv("TCI_SLACK_ACTORS", json.dumps({"T1:U0A96817R8S": "tarekziade"}))
+    assert links.mention("tarekziade") == "<@U0A96817R8S>"

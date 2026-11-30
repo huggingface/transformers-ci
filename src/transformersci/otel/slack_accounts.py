@@ -47,6 +47,28 @@ def allowed(owner):
     ] in os.getenv("TCI_SLACK_TEAM_IDS", "").split(",")
 
 
+def mention(login):
+    """Slack's mention of the member linked to this GitHub login ("<@U123>"), else the login itself. Configured actors
+    (TCI_SLACK_ACTORS) first, then the accounts members linked themselves."""
+    login = str(login or "")
+    for owner, configured in manual().items():
+        if configured.lower() == login.lower():
+            return f"<@{owner.split(':')[1]}>"
+    if login and os.getenv("PYTEST_TRACE_EXPORTER_RUN_STORE"):
+        try:
+            with slack_commands.connect() as db:
+                init(db)
+                row = db.execute(
+                    "SELECT owner FROM slack_accounts WHERE lower(login)=lower(?) ORDER BY created DESC",
+                    (login,),
+                ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row:
+            return f"<@{row[0].split(':')[1]}>"
+    return login
+
+
 def lookup(owner, *, refresh=False):
     configured = manual().get(owner)
     if configured:
