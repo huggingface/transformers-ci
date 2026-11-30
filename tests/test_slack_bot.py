@@ -109,15 +109,20 @@ def test_bench_pr_queues_a_pr_bench_for_the_linked_identity(commands):
         commands, b"bench", lambda *args: calls.append(args) or "queued"
     )
     assert calls[0][:3] == ("bench", "49542", "maintainer")
-    for i, text in enumerate(["bench 49544 compile", "bench 49545 small compile"]):
+    texts = ["bench 49544 compile", "bench 49545 small compile", "bench 49547 load",
+             "bench 49548 small compile load"]  # fmt: skip
+    for i, text in enumerate(texts):
         commands["text"] = [text]
         slack_commands.queue(
             commands, f"c{i}".encode(), lambda *args: calls.append(args) or "queued"
         )
-    assert [c[1] for c in calls[1:]] == ["49544 compile", "49545 small compile"]
+    assert [c[1] for c in calls[1:]] == [t.split(" ", 1)[1] for t in texts]
     calls.clear()
-    commands["text"] = ["bench 49546 small tiny"]  # two boxes: not a command
-    slack_commands.queue(commands, b"c9", lambda *args: calls.append(args))
+    for i, text in enumerate(["bench 49546 small tiny", "bench 49549 load load"]):
+        commands["text"] = [text]  # two boxes, a repeated option: not a command
+        slack_commands.queue(
+            commands, f"x{i}".encode(), lambda *args: calls.append(args)
+        )
     assert not calls
     calls.append(None)
     commands["user_id"] = ["U2"]  # no linked GitHub account

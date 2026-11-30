@@ -16,8 +16,10 @@ PR benches share the queue and the worker: `tperf ab` of a transformers PR's hea
 on the uncompiled daily scenarios (one step per scenario). Asked for from `tperf bench <PR>` (a CLI token with
 bench:submit), `@askserge bench <PR>` in Slack (a linked GitHub account), or a browser session:
 
-  POST /benchmarks/pr-bench               {"pr": <number>, "compile": true?}; the head commit is read from GitHub,
-                                          the scenarios from the snapshot (uncompiled; "compile" adds the compiled ones)
+  POST /benchmarks/pr-bench               {"pr": <number>, "compile": true?, "load": true?}; the head commit is read
+                                          from GitHub, the scenarios from the snapshot (uncompiled; "compile" adds the
+                                          compiled ones); "load" adds the from_pretrained benches (LOAD_SCENARIOS,
+                                          compared on load time), added anyway when the PR touches LOADING_PATHS
   GET  /benchmarks/pr-bench/<id>          one PR bench (?format=json for JSON)
 
   GET  /benchmarks/queue                  members only (a dashboard session): per bench box, the running job and
@@ -78,6 +80,25 @@ ID = re.compile(r"[0-9a-f]{12}")
 PR = re.compile(r"[1-9][0-9]{0,9}")
 REPO = "huggingface/transformers"
 PR_ROUNDS = 6  # 3 rounds gave a 95% CI of ±17% on gemma-3-1b; 6 gave ±3.7%
+# from_pretrained benches, compared on `load` (startup_load_time_s, once per run): the daily scenarios load the model
+# outside their measurements, so a loading-path PR moves nothing they report. bf16 is the plain path; the FP8
+# checkpoint goes through the quantizer and its weight conversions (on an A10G, sm_86, it dequantizes to bf16 while
+# loading: the FP8 load path, not FP8 kernels). Short generations: only the load is compared.
+LOAD_SCENARIOS = (
+    {"model": "google/gemma-3-1b-it", "label": "from_pretrained · bf16 checkpoint"},
+    {"model": "Qwen/Qwen3-1.7B-FP8", "label": "from_pretrained · FP8 checkpoint"},
+)
+LOAD_BENCH_ARGS = "-w 1 -i 3 -b 1 -s 128 -n 16"
+# A PR touching one of these gets the from_pretrained benches without asking
+LOADING_PATHS = re.compile(
+    r"src/transformers/(?:modeling_utils|core_model_loading|conversion_mapping|safetensors_conversion)\.py"
+    r"|src/transformers/quantizers/"
+    r"|src/transformers/utils/quantization_config\.py"
+    r"|src/transformers/integrations/(?:accelerate|aqlm|awq|bitnet|bitsandbytes|deepgemm|eetq|fbgemm_fp8"
+    r"|finegrained_fp8|fp_quant|ggml|gptq|higgs|hqq|metal_quantization|mxfp4|nvfp4|quanto|quark|sinq|spqr"
+    r"|torchao|vptq)\.py"
+)
+PR_FILE_PAGES = 30  # GitHub lists at most 3000 files of a PR, 100 per page
 ENDINGS = {
     "culprit": "found the commit",
     "range": "narrowed to a range",
@@ -445,6 +466,50 @@ def pr_scenarios(
     return scenarios
 
 
+def load_scenarios() -> list[dict]:
+    """The from_pretrained scenarios of a PR bench: one per checkpoint, compared on `load`."""
+    return [
+        {
+            "series": f"load:{s['model']}",
+            "model": s["model"],
+            "label": s["label"],
+            "scenario": {"attn_implementation": "sdpa"},
+            "bench_args": LOAD_BENCH_ARGS,
+            "metric": "load",
+        }
+        for s in LOAD_SCENARIOS
+    ]
+
+
+def touches_loading(paths: list[str]) -> bool:
+    """Whether a PR's changed files include the model loading or quantization code."""
+    return any(LOADING_PATHS.match(p) for p in paths)
+
+
+def pr_files(pr: str, token: str) -> list[str] | None:
+    """The PR's changed paths (renames: both sides), or None when GitHub does not answer."""
+    paths: list[str] = []
+    for page in range(1, PR_FILE_PAGES + 1):
+        try:
+            files = auth.github_json(
+                f"https://api.github.com/repos/{REPO}/pulls/{pr}/files?per_page=100&page={page}",
+                token=token,
+            )
+        except (HTTPError, URLError, OSError, auth.AuthError):
+            log.warning("PR #%s: listing its files failed", pr, exc_info=True)
+            return None
+        if not isinstance(files, list):
+            return None
+        for f in files:
+            if isinstance(f, dict):
+                paths += [
+                    str(p) for p in (f.get("filename"), f.get("previous_filename")) if p
+                ]
+        if len(files) < 100:
+            break
+    return paths
+
+
 def pull_request(pr: str) -> dict:
     """The PR's head commit and title, through the GitHub App; only open PRs are benched."""
     token = github_app.app_token()
@@ -466,7 +531,14 @@ def pull_request(pr: str) -> dict:
     head = str((pull.get("head") or {}).get("sha", ""))
     if not SHA.fullmatch(head):
         raise Error(503, "github_unavailable")
-    return {"head": head, "title": str(pull.get("title", ""))[:200]}
+    paths = pr_files(
+        pr, token
+    )  # None: unknown, the bench runs without the from_pretrained scenarios
+    return {
+        "head": head,
+        "title": str(pull.get("title", ""))[:200],
+        "loading": bool(paths and touches_loading(paths)),
+    }
 
 
 def build_pr_job(
@@ -475,8 +547,12 @@ def build_pr_job(
     pull: dict,
     box: dict | None = None,
     compiled: bool = False,
+    load: bool = False,
 ) -> dict:
+    """A PR bench job. The from_pretrained scenarios come in when asked (load) or when the PR touches the loading
+    code; "loading" says which ("asked", "auto", or None)."""
     box = box or default_box()
+    loading = "asked" if load else "auto" if pull.get("loading") else None
     return {
         "kind": "pr",
         "series": f"pr:{pr}@{box['name']}",
@@ -484,22 +560,44 @@ def build_pr_job(
         "pr": int(pr),
         "title": pull["title"],
         "head": pull["head"],
-        "scenarios": pr_scenarios(snapshot, box, compiled),
+        "scenarios": pr_scenarios(snapshot, box, compiled)
+        + (load_scenarios() if loading else []),
         "compiled": compiled,
+        "loading": loading,
         "metric": "e2e",
         "rounds": PR_ROUNDS,
     }
 
 
+def scenarios_text(job: dict) -> str:
+    """ "4 daily scenarios + 2 from_pretrained (the PR touches loading code)", as the queued message says it."""
+    daily = sum(1 for s in job["scenarios"] if not s.get("metric"))
+    load = len(job["scenarios"]) - daily
+    text = f"{daily} daily scenarios" + (
+        ", compiled included" if job.get("compiled") else ""
+    )
+    if load:
+        why = " (the PR touches loading code)" if job.get("loading") == "auto" else ""
+        text += f" + {load} from_pretrained{why}"
+    return text
+
+
 def submit_pr(
-    pr: str, user: dict, box: str | None = None, compiled: bool = False
+    pr: str,
+    user: dict,
+    box: str | None = None,
+    compiled: bool = False,
+    load: bool = False,
 ) -> dict:
     """Queue a PR bench for a member (browser, CLI token, or Slack's linked GitHub login), on a box (the default),
-    with the compiled daily scenarios too when asked."""
+    with the compiled daily scenarios too when asked, and the from_pretrained ones when asked or when the PR touches
+    the loading code."""
     if not PR.fullmatch(str(pr)):
         raise Error(400, "invalid_request")
     target = find_box(box)
-    job = build_pr_job(snapshot(), str(pr), pull_request(str(pr)), target, compiled)
+    job = build_pr_job(
+        snapshot(), str(pr), pull_request(str(pr)), target, compiled, load
+    )
     still_member(user)
     db = store()
     created = db.create(job, user["login"], user.get("user_id", 0))
@@ -615,7 +713,8 @@ def describe_step(step: dict) -> str:
         return f"{step.get('role', '')} {where}: {step['verdict']}".strip()
     lo, hi = step["ci"]
     verdict = pr_verdict(step) if step.get("scenario") else step["verdict"]
-    return f"{step.get('role', '')} {where}: {step['change']:+.2f}% [{lo:+.2f}, {hi:+.2f}] → {verdict}".strip()
+    metric = f"{step['metric']} " if step.get("metric") not in (None, "e2e") else ""
+    return f"{step.get('role', '')} {where}: {metric}{step['change']:+.2f}% [{lo:+.2f}, {hi:+.2f}] → {verdict}".strip()
 
 
 def describe_result(job: dict) -> str:
@@ -668,7 +767,7 @@ def announce(db: Store, job: dict) -> None:
         text = (
             f"*PR bench: <https://github.com/{REPO}/pull/{job['pr']}|#{job['pr']}> {job['title']}*, "
             f"requested by {job['requester']}\n`{job['head'][:10]}` against its merge-base with main, "
-            f"{len(job['scenarios'])} daily scenarios on {box_label(job)} · <{job_url(job)}|job page>"
+            f"{scenarios_text(job)} on {box_label(job)} · <{job_url(job)}|job page>"
         )
         if ts := slack(job, text, thread=False):
             db.set_slack_ts(job["id"], ts)
@@ -840,6 +939,7 @@ def handle_pr(handler, method: str, tail: str, query: str) -> None:
                 user,
                 str(data.get("box") or "") or None,
                 data.get("compile") is True,
+                data.get("load") is True,
             )
             handler._reply_json(201, {"id": created["id"], "url": job_path(created)})
         elif method == "GET" and ID.fullmatch(tail):
@@ -1028,7 +1128,13 @@ def pr_page(job: dict, theme: str = "dark") -> str:
             if base
             else " against its merge-base with main"
         )
-        + f", {job['metric']}, {job['rounds']} paired rounds, GPUs swapped each round; change = head vs base, "
+        + f", {job['metric']}"
+        + (
+            " (load time for the from_pretrained scenarios)"
+            if any(s.get("metric") == "load" for s in job["scenarios"])
+            else ""
+        )
+        + f", {job['rounds']} paired rounds, GPUs swapped each round; change = head vs base, "
         "positive is slower; verdicts as <code>tperf ab compare</code> (95% CI, 1% threshold)</p>"
         + progress(job, len(done), len(job["scenarios"]), state)
     )

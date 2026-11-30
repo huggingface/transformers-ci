@@ -20,6 +20,7 @@ from . import rerun_actions
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="slack-command")
 _SLOTS = threading.BoundedSemaphore(4)
 _LOG = logging.getLogger(__name__)
+BENCH_OPTIONS = {"compile", "load"}  # `bench <PR>` words that are not a box name
 
 
 @contextmanager
@@ -93,13 +94,15 @@ def queue(
         and parts[0] in {"pr", "rerun", "investigate", "bench", "bench-pr"}
         and re.fullmatch(r"[1-9][0-9]{0,9}", parts[1])
     ) or (
-        # bench <PR> [<box>] [compile]: a bench box other than the default, the compiled scenarios too
-        3 <= len(parts) <= 4
+        # bench <PR> [<box>] [compile] [load]: a bench box other than the default, the compiled scenarios too, the
+        # from_pretrained ones too; at most one box
+        3 <= len(parts) <= 5
         and parts[0] in {"bench", "bench-pr"}
         and re.fullmatch(r"[1-9][0-9]{0,9}", parts[1])
         and all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", p) for p in parts[2:])
         and parts[2:].count("compile") <= 1
-        and (len(parts) == 3 or "compile" in parts[2:])
+        and parts[2:].count("load") <= 1
+        and sum(p not in BENCH_OPTIONS for p in parts[2:]) <= 1
     ):
         operation, pr = parts[0], " ".join(parts[1:])
         operation = "bench" if operation == "bench-pr" else operation
@@ -298,17 +301,18 @@ def execute(
 
 
 def bench(argument, actor, dashboard):
-    """Queue a PR bench (tperf ab of the PR against main on a bench box) for a linked member: "<PR> [box] [compile]"
-    ("compile" adds the compiled daily scenarios)."""
+    """Queue a PR bench (tperf ab of the PR against main on a bench box) for a linked member: "<PR> [box] [compile]
+    [load]" ("compile" adds the compiled daily scenarios, "load" the from_pretrained ones, which a PR touching the
+    loading code gets anyway)."""
     from transformersci.benchmarks import bisect
 
     if not bisect.enabled():
         return "PR benches are not enabled on this dashboard."
     pr, *rest = str(argument).split()
-    compiled = "compile" in rest
-    box = next((t for t in rest if t != "compile"), "")
+    compiled, load = "compile" in rest, "load" in rest
+    box = next((t for t in rest if t not in BENCH_OPTIONS), "")
     try:
-        job = bisect.submit_pr(pr, {"login": actor}, box or None, compiled)
+        job = bisect.submit_pr(pr, {"login": actor}, box or None, compiled, load)
     except bisect.Error as exc:
         reasons = {
             "pr_already_queued": f"PR #{pr} already has a bench queued or running.",
@@ -322,8 +326,7 @@ def bench(argument, actor, dashboard):
         }
         return "Bench refused: " + reasons.get(exc.error, exc.error)
     return (
-        f"PR bench queued for #{pr} on {bisect.box_label(job)} ({len(job['scenarios'])} daily scenarios"
-        f"{', compiled included' if compiled else ''} against main). "
+        f"PR bench queued for #{pr} on {bisect.box_label(job)} ({bisect.scenarios_text(job)} against main). "
         f"Results: <{dashboard}{bisect.job_path(job)}|job page>; progress in #transformers-benchmark."
     )
 
