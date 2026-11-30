@@ -446,19 +446,24 @@ def test_pr_files_pages_and_counts_renames(monkeypatch):
     }
     calls = []
 
-    def github_json(url, token):
+    def github_json(url, token, limit):
         calls.append(url)
+        assert limit == bisect.PR_FILES_LIMIT
         return pages[int(url.rsplit("page=", 1)[1])]
 
     monkeypatch.setattr(bisect.auth, "github_json", github_json)
     paths = bisect.pr_files("123", "t")
     assert len(calls) == 2 and len(paths) == 102 and bisect.touches_loading(paths)
 
-    def broken(url, token):
-        raise bisect.URLError("down")
+    for error in (bisect.URLError("down"), ValueError("Unterminated string")):
 
-    monkeypatch.setattr(bisect.auth, "github_json", broken)
-    assert bisect.pr_files("123", "t") is None
+        def broken(url, token, limit, error=error):
+            raise error
+
+        monkeypatch.setattr(bisect.auth, "github_json", broken)
+        assert (
+            bisect.pr_files("123", "t") is None
+        )  # the bench still queues, daily scenarios only
 
 
 def test_a_load_step_names_its_metric():

@@ -366,7 +366,8 @@ class NoRedirect(HTTPRedirectHandler):
         raise AuthError(502, "unexpected_github_redirect")
 
 
-def github_json(url, *, data=None, token=None):
+def github_json(url, *, data=None, token=None, limit=65536):
+    """GitHub's JSON answer to url, reading at most limit bytes (a longer answer fails to parse: ValueError)."""
     headers = {"Accept": "application/json", "User-Agent": "transformers-ci-dashboard"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -381,7 +382,7 @@ def github_json(url, *, data=None, token=None):
     with build_opener(
         ProxyHandler({"https": proxy} if proxy else {}), NoRedirect()
     ).open(request, timeout=15) as response:
-        result = json.loads(response.read(65536))
+        result = json.loads(response.read(limit))
     if not isinstance(result, (dict, list)) or "error" in result:
         raise AuthError(401, "github_authorization_failed")
     return result
