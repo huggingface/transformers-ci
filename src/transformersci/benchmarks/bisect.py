@@ -99,6 +99,9 @@ LOADING_PATHS = re.compile(
     r"|torchao|vptq)\.py"
 )
 PR_FILE_PAGES = 30  # GitHub lists at most 3000 files of a PR, 100 per page
+PR_FILES_LIMIT = (
+    16 << 20
+)  # bytes per page: each file comes with its patch, 100 of them pass 64 KiB easily
 ENDINGS = {
     "culprit": "found the commit",
     "range": "narrowed to a range",
@@ -494,8 +497,9 @@ def pr_files(pr: str, token: str) -> list[str] | None:
             files = auth.github_json(
                 f"https://api.github.com/repos/{REPO}/pulls/{pr}/files?per_page=100&page={page}",
                 token=token,
+                limit=PR_FILES_LIMIT,
             )
-        except (HTTPError, URLError, OSError, auth.AuthError):
+        except (HTTPError, URLError, OSError, ValueError, auth.AuthError):
             log.warning("PR #%s: listing its files failed", pr, exc_info=True)
             return None
         if not isinstance(files, list):
