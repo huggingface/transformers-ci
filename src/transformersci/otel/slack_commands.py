@@ -20,7 +20,8 @@ from . import rerun_actions
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="slack-command")
 _SLOTS = threading.BoundedSemaphore(4)
 _LOG = logging.getLogger(__name__)
-BENCH_OPTIONS = {"compile", "load"}  # `bench <PR>` words that are not a box name
+# `bench <PR>` words that are not a box name (benchmarks.bisect.PR_OPTIONS, kept import-free here)
+BENCH_OPTIONS = {"compile", "load", "tp", "serve", "processors", "all"}
 
 
 @contextmanager
@@ -94,14 +95,13 @@ def queue(
         and parts[0] in {"pr", "rerun", "investigate", "bench", "bench-pr"}
         and re.fullmatch(r"[1-9][0-9]{0,9}", parts[1])
     ) or (
-        # bench <PR> [<box>] [compile] [load]: a bench box other than the default, the compiled scenarios too, the
-        # from_pretrained ones too; at most one box
-        3 <= len(parts) <= 5
+        # bench <PR> [<box>] [compile] [load] [tp] [serve] [processors] [all]: a bench box other than the default,
+        # and scenarios beyond the uncompiled one-GPU ones; at most one box, each option once
+        3 <= len(parts) <= 3 + len(BENCH_OPTIONS)
         and parts[0] in {"bench", "bench-pr"}
         and re.fullmatch(r"[1-9][0-9]{0,9}", parts[1])
         and all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", p) for p in parts[2:])
-        and parts[2:].count("compile") <= 1
-        and parts[2:].count("load") <= 1
+        and all(parts[2:].count(o) <= 1 for o in BENCH_OPTIONS)
         and sum(p not in BENCH_OPTIONS for p in parts[2:]) <= 1
     ):
         operation, pr = parts[0], " ".join(parts[1:])
@@ -302,17 +302,23 @@ def execute(
 
 def bench(argument, actor, dashboard):
     """Queue a PR bench (tperf ab of the PR against main on a bench box) for a linked member: "<PR> [box] [compile]
-    [load]" ("compile" adds the compiled daily scenarios, "load" the from_pretrained ones, which a PR touching the
-    loading code gets anyway)."""
+    [load] [tp] [serve] [processors] [all]" ("compile" adds the compiled daily scenarios, "load" the from_pretrained
+    ones, "tp" the tensor/pipeline parallel ones, "serve" the `transformers serve` ones, "processors" the multimodal
+    processor and encoder ones; a PR touching the matching code gets load, tp, serve and processors anyway; "all" is
+    every one of them)."""
     from transformersci.benchmarks import bisect
 
     if not bisect.enabled():
         return "PR benches are not enabled on this dashboard."
     pr, *rest = str(argument).split()
-    compiled, load = "compile" in rest, "load" in rest
+    every = "all" in rest
+    compiled, load = every or "compile" in rest, every or "load" in rest
+    extras = frozenset(k for k in bisect.EXTRAS if every or k in rest)
     box = next((t for t in rest if t not in BENCH_OPTIONS), "")
     try:
-        job = bisect.submit_pr(pr, {"login": actor}, box or None, compiled, load)
+        job = bisect.submit_pr(
+            pr, {"login": actor}, box or None, compiled, load, extras
+        )
     except bisect.Error as exc:
         reasons = {
             "pr_already_queued": f"PR #{pr} already has a bench queued or running.",

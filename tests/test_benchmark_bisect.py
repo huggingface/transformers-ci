@@ -434,6 +434,145 @@ def test_loading_paths():
     assert not bisect.touches_loading(other)
 
 
+TP = {
+    **SERIES,
+    "key": "llama-tp",
+    "model": "meta-llama/Llama-2-7b-hf",
+    "scenario": "sdpa + tensor parallel",
+    "bisect": {
+        "bench_args": "-n 64",
+        "config": {"attn_implementation": "sdpa"},
+        "bench": "parallel",
+        "tp": 2,
+    },
+}
+PP = {
+    **TP,
+    "key": "llama-pp",
+    "scenario": "sdpa + pipeline parallel (2 stages)",
+    "bisect": {**TP["bisect"], "config": {"attn_implementation": "sdpa", "pp_size": 2}},
+}
+SERVE = {
+    **SERIES,
+    "key": "serve-chat",
+    "group": "Serve",
+    "model": "Qwen/Qwen3-1.7B",
+    "scenario": "transformers serve, chat",
+    "bisect": {"serve": "chat", "bench": "serve"},
+}
+PROC = {**SERIES, "key": "proc-qwen", "group": "Multimodal processors (CPU)", "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "scenario": "images-mixed · b8", "bisect": {"bench": "processors", "name": "qwen-images",
+        "processors": {"model": "Qwen/Qwen2.5-VL-7B-Instruct", "inputs": "images-mixed", "batch": 8}}}  # fmt: skip
+EVERY = {"pages": {"main.html": {"series": [SERIES, COMPILED, TP, PP, SERVE, PROC]}}}
+
+
+def test_a_plain_pr_bench_leaves_out_parallel_serve_and_processor_scenarios(
+    pr_service, monkeypatch
+):
+    monkeypatch.setattr(bisect, "snapshot", lambda: EVERY)
+    _, reply = submit_pr()
+    job = bisect.store().get(reply["id"])
+    assert [s["series"] for s in job["scenarios"]] == ["gemma-fa2"] and job[
+        "extras"
+    ] == {}
+
+
+def test_each_extra_pr_bench_option_adds_its_scenarios_and_their_launch(
+    pr_service, monkeypatch
+):
+    monkeypatch.setattr(bisect, "snapshot", lambda: EVERY)
+    h = Handler(
+        "/benchmarks/pr-bench",
+        {"pr": 123, "tp": True, "serve": True, "processors": True},
+    )
+    assert bisect.handle(h, "POST") and h.reply[0] == 201
+    job = bisect.store().get(h.reply[1]["id"])
+    by = {s["series"]: s for s in job["scenarios"]}
+    assert list(by) == ["gemma-fa2", "llama-tp", "llama-pp", "serve-chat", "proc-qwen"]
+    assert by["llama-tp"]["bench"] == "parallel" and by["llama-tp"]["tp"] == 2
+    assert by["llama-pp"]["scenario"] == {"attn_implementation": "sdpa", "pp_size": 2}
+    assert by["serve-chat"]["serve"] == "chat" and by["serve-chat"]["bench"] == "serve"
+    assert (
+        by["proc-qwen"]["processors"]["inputs"] == "images-mixed"
+        and by["proc-qwen"]["name"] == "qwen-images"
+    )
+    assert job["extras"] == {"tp": "asked", "serve": "asked", "processors": "asked"}
+    text = pr_service[0][1]
+    assert "+ 2 tensor/pipeline parallel" in text and "+ 1 transformers serve" in text
+    assert "+ 1 multimodal processors/encoders" in text
+
+
+def test_all_asks_for_every_scenario(pr_service, monkeypatch):
+    monkeypatch.setattr(bisect, "snapshot", lambda: EVERY)
+    h = Handler("/benchmarks/pr-bench", {"pr": 123, "all": True})
+    assert bisect.handle(h, "POST") and h.reply[0] == 201
+    job = bisect.store().get(h.reply[1]["id"])
+    assert (
+        job["compiled"] is True
+        and job["loading"] == "asked"
+        and len(job["extras"]) == 3
+    )
+    assert len(job["scenarios"]) == 6 + len(bisect.LOAD_SCENARIOS)
+
+
+def test_a_pr_touching_distributed_code_gets_the_parallel_scenarios(
+    pr_service, monkeypatch
+):
+    monkeypatch.setattr(bisect, "snapshot", lambda: EVERY)
+    monkeypatch.setattr(
+        bisect,
+        "pull_request",
+        lambda pr: {"head": HEAD, "title": "PP", "touches": ["tp"]},
+    )
+    _, reply = submit_pr()
+    job = bisect.store().get(reply["id"])
+    assert job["extras"] == {"tp": "auto"}
+    assert [s["series"] for s in job["scenarios"]] == [
+        "gemma-fa2",
+        "llama-tp",
+        "llama-pp",
+    ]
+    assert "(the PR touches distributed code)" in pr_service[0][1]
+
+
+def test_an_extra_the_box_has_no_scenario_for_is_said(pr_service):
+    h = Handler("/benchmarks/pr-bench", {"pr": 123, "serve": True})
+    assert bisect.handle(h, "POST") and h.reply[0] == 201
+    assert "no transformers serve scenario on this box" in pr_service[0][1]
+
+
+def test_extra_paths():
+    touches = {
+        "tp": ["src/transformers/distributed/tensor_parallel.py", "src/transformers/distributed/pipeline_parallel.py"],
+        "serve": ["src/transformers/cli/serve.py", "src/transformers/cli/serving/server.py"],
+        "processors": ["src/transformers/processing_utils.py", "src/transformers/image_processing_utils.py",
+                       "src/transformers/video_utils.py", "src/transformers/feature_extraction_utils.py",
+                       "src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py"],
+    }  # fmt: skip
+    for option, paths in touches.items():
+        for path in paths:
+            assert [k for k, rx in bisect.EXTRA_PATHS.items() if rx.match(path)] == [
+                option
+            ], path
+    for path in (
+        "src/transformers/models/llama/modeling_llama.py",
+        "src/transformers/cli/chat.py",
+        "docs/x.md",
+    ):
+        assert not any(rx.match(path) for rx in bisect.EXTRA_PATHS.values()), path
+
+
+def test_a_parallel_series_bisects_on_its_own_box(two_boxes, monkeypatch):
+    flagged = [{**b, "bisect": b["name"] == "small"} for b in BOXES]
+    monkeypatch.setenv("TCI_BENCHMARK_BOXES", json.dumps(flagged))
+    tp = {**TP, "instance_type": "g5.48xlarge"}
+    assert bisect.bisect_box(tp)["name"] == "big"
+    job = bisect.build_job(
+        {"pages": {"main.html": {"series": [tp]}}}, "llama-tp", GOOD, BAD
+    )
+    assert (job["bench"], job["tp"], job["box"]) == ("parallel", 2, "big")
+
+
 def test_pr_files_pages_and_counts_renames(monkeypatch):
     pages = {
         1: [{"filename": f"docs/{i}.md"} for i in range(100)],

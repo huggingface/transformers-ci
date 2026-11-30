@@ -16,10 +16,15 @@ PR benches share the queue and the worker: `tperf ab` of a transformers PR's hea
 on the uncompiled daily scenarios (one step per scenario). Asked for from `tperf bench <PR>` (a CLI token with
 bench:submit), `@askserge bench <PR>` in Slack (a linked GitHub account), or a browser session:
 
-  POST /benchmarks/pr-bench               {"pr": <number>, "compile": true?, "load": true?}; the head commit is read
-                                          from GitHub, the scenarios from the snapshot (uncompiled; "compile" adds the
-                                          compiled ones); "load" adds the from_pretrained benches (LOAD_SCENARIOS,
-                                          compared on load time), added anyway when the PR touches LOADING_PATHS
+  POST /benchmarks/pr-bench               {"pr": <number>, "compile": true?, "load": true?, "tp": true?,
+                                          "serve": true?, "processors": true?, "all": true?}; the head commit is read
+                                          from GitHub, the scenarios from the snapshot (uncompiled one-GPU generation;
+                                          "compile" adds the compiled ones); "load" adds the from_pretrained benches
+                                          (LOAD_SCENARIOS, compared on load time), added anyway when the PR touches
+                                          LOADING_PATHS; "tp" the tensor and pipeline parallel scenarios, "serve" the
+                                          `transformers serve` ones, "processors" the multimodal processor and encoder
+                                          ones, each added anyway when the PR touches its EXTRA_PATHS; "all" is all of
+                                          them
   GET  /benchmarks/pr-bench/<id>          one PR bench (?format=json for JSON)
 
   GET  /benchmarks/queue                  members only (a dashboard session): per bench box, the running job and
@@ -98,6 +103,21 @@ LOADING_PATHS = re.compile(
     r"|finegrained_fp8|fp_quant|ggml|gptq|higgs|hqq|metal_quantization|mxfp4|nvfp4|quanto|quark|sinq|spqr"
     r"|torchao|vptq)\.py"
 )
+# The daily scenarios beyond one-GPU generation (the snapshot's "bench" of a series), by PR bench option: each runs
+# when asked, or when the PR touches its paths. The processor models are the daily processors suite's checkpoints.
+EXTRAS = {"tp": "parallel", "serve": "serve", "processors": "processors"}
+EXTRA_PATHS = {
+    "tp": re.compile(
+        r"src/transformers/distributed/|src/transformers/integrations/tensor_parallel\.py"
+    ),
+    "serve": re.compile(r"src/transformers/cli/serv(?:e\.py|ing/)"),
+    "processors": re.compile(
+        r"src/transformers/(?:processing_utils|image_processing_\w+|image_utils|video_processing_utils|video_utils"
+        r"|audio_utils|feature_extraction_\w+)\.py"
+        r"|src/transformers/models/(?:llava_onevision|qwen2_vl|qwen2_5_vl|whisper)/"
+    ),
+}
+PR_OPTIONS = ("compile", "load", *EXTRAS, "all")  # what a PR bench request may ask for
 PR_FILE_PAGES = 30  # GitHub lists at most 3000 files of a PR, 100 per page
 PR_FILES_LIMIT = (
     16 << 20
@@ -173,7 +193,10 @@ def series_box(series: dict) -> dict:
 
 
 def bisect_box(series: dict) -> dict:
-    """Where a bisect of this series runs: the bisect box if one is set, else the box that produced the series."""
+    """Where a bisect of this series runs: the bisect box if one is set, else the box that produced the series. A
+    tensor/pipeline parallel series always runs where it was produced: the bisect box may have one GPU."""
+    if (series.get("bisect") or {}).get("bench") == "parallel":
+        return series_box(series)
     return next((b for b in boxes() if b["bisect"]), None) or series_box(series)
 
 
@@ -411,8 +434,13 @@ def build_job(snapshot: dict, series_key: str, good: str, bad: str) -> dict:
         "model": series["model"],
         "scenario_label": series["scenario"],
         "gpu": series["gpu"],
-        "scenario": series["bisect"]["config"],
-        "bench_args": series["bisect"]["bench_args"],
+        "scenario": series["bisect"].get("config") or {},
+        "bench_args": series["bisect"].get("bench_args") or "",
+        **{
+            k: series["bisect"][k]
+            for k in ("bench", "tp", "serve", "processors", "name")
+            if k in series["bisect"]
+        },
         "good": good,
         "bad": bad,
         "good_date": before["date"][:10],
@@ -425,16 +453,19 @@ def build_job(snapshot: dict, series_key: str, good: str, bad: str) -> dict:
 
 
 def pr_scenarios(
-    snapshot: dict, box: dict | None = None, compiled: bool = False
+    snapshot: dict,
+    box: dict | None = None,
+    compiled: bool = False,
+    benches: frozenset[str] | set[str] = frozenset(),
 ) -> list[dict]:
     """The daily scenarios a PR bench runs: every daily series the worker can rerun, uncompiled, of the box's own
     daily run (the default box's when the box has none yet). With compiled, the box's torch.compile series too (a
     change to a compiled-only path, e.g. CUDA graphs, is invisible uncompiled); they cost a compile per side and
     round, so they are asked for."""
     allowed = (
-        {"attn_implementation", "compile_kwargs"}
+        {"attn_implementation", "compile_kwargs", "pp_size"}
         if compiled
-        else {"attn_implementation"}
+        else {"attn_implementation", "pp_size"}
     )
     page = snapshot.get("pages", {}).get("main.html") or {}
     every = page.get("series", [])
@@ -445,25 +476,36 @@ def pr_scenarios(
     seen = set()
     for s in own or fallback:
         spec = s.get("bisect")
-        if (
-            not spec
-            or "attn_implementation" not in spec["config"]
+        if not spec:
+            continue
+        bench = spec.get("bench") or "generation"
+        if bench != "generation" and bench not in benches:
+            continue
+        if bench in ("generation", "parallel") and (
+            "attn_implementation" not in spec["config"]
             or not set(spec["config"]) <= allowed
         ):
             continue
         if (s["model"], s["scenario"]) in seen:
             continue
         seen.add((s["model"], s["scenario"]))
-        scenarios.append(
+        scenario = {
+            "series": s["key"],
+            "model": s["model"],
+            "label": s["scenario"],
+            "gpu": s["gpu"],
+            "scenario": spec.get("config") or {},
+            "bench_args": spec.get("bench_args") or "",
+        }
+        # how the worker launches it: torchrun over "tp" GPUs, `transformers serve`, or tperf.processors.bench
+        scenario.update(
             {
-                "series": s["key"],
-                "model": s["model"],
-                "label": s["scenario"],
-                "gpu": s["gpu"],
-                "scenario": spec["config"],
-                "bench_args": spec["bench_args"],
+                k: spec[k]
+                for k in ("bench", "tp", "serve", "processors", "name")
+                if k in spec
             }
         )
+        scenarios.append(scenario)
     if not scenarios:
         raise Error(503, "no_pr_bench_scenarios")
     return scenarios
@@ -542,6 +584,9 @@ def pull_request(pr: str) -> dict:
         "head": head,
         "title": str(pull.get("title", ""))[:200],
         "loading": bool(paths and touches_loading(paths)),
+        "touches": [
+            k for k, rx in EXTRA_PATHS.items() if any(rx.match(p) for p in paths or [])
+        ],
     }
 
 
@@ -552,11 +597,18 @@ def build_pr_job(
     box: dict | None = None,
     compiled: bool = False,
     load: bool = False,
+    extras: frozenset[str] | set[str] = frozenset(),
 ) -> dict:
     """A PR bench job. The from_pretrained scenarios come in when asked (load) or when the PR touches the loading
-    code; "loading" says which ("asked", "auto", or None)."""
+    code; "loading" says which ("asked", "auto", or None). Likewise each of EXTRAS (tp, serve, processors): "extras"
+    maps the ones the job runs to "asked" or "auto"."""
     box = box or default_box()
     loading = "asked" if load else "auto" if pull.get("loading") else None
+    chosen = {
+        k: "asked" if k in extras else "auto"
+        for k in EXTRAS
+        if k in extras or k in (pull.get("touches") or [])
+    }
     return {
         "kind": "pr",
         "series": f"pr:{pr}@{box['name']}",
@@ -564,26 +616,57 @@ def build_pr_job(
         "pr": int(pr),
         "title": pull["title"],
         "head": pull["head"],
-        "scenarios": pr_scenarios(snapshot, box, compiled)
+        "scenarios": pr_scenarios(
+            snapshot, box, compiled, frozenset(EXTRAS[k] for k in chosen)
+        )
         + (load_scenarios() if loading else []),
         "compiled": compiled,
         "loading": loading,
+        "extras": chosen,
         "metric": "e2e",
         "rounds": PR_ROUNDS,
     }
 
 
 def scenarios_text(job: dict) -> str:
-    """ "4 daily scenarios + 2 from_pretrained (the PR touches loading code)", as the queued message says it."""
-    daily = sum(1 for s in job["scenarios"] if not s.get("metric"))
-    load = len(job["scenarios"]) - daily
-    text = f"{daily} daily scenarios" + (
+    """ "4 daily scenarios + 3 tensor/pipeline parallel (the PR touches distributed code) + 2 from_pretrained (the PR
+    touches loading code)", as the queued message says it."""
+
+    def bench(s: dict) -> str:
+        return "load" if s.get("metric") else s.get("bench") or "generation"
+
+    counts: dict[str, int] = {}
+    for s in job["scenarios"]:
+        counts[bench(s)] = counts.get(bench(s), 0) + 1
+    text = f"{counts.get('generation', 0)} daily scenarios" + (
         ", compiled included" if job.get("compiled") else ""
     )
-    if load:
+    extras = job.get("extras") or {}
+    for option, name, what in (
+        ("tp", "parallel", "tensor/pipeline parallel"),
+        ("serve", "serve", "transformers serve"),
+        ("processors", "processors", "multimodal processors/encoders"),
+    ):
+        if counts.get(name):
+            why = (
+                f" (the PR touches {EXTRA_WHY[option]})"
+                if extras.get(option) == "auto"
+                else ""
+            )
+            text += f" + {counts[name]} {what}{why}"
+        elif option in extras:
+            text += f" + no {what} scenario on this box"
+    if counts.get("load"):
         why = " (the PR touches loading code)" if job.get("loading") == "auto" else ""
-        text += f" + {load} from_pretrained{why}"
+        text += f" + {counts['load']} from_pretrained{why}"
     return text
+
+
+EXTRA_WHY = {
+    "tp": "distributed code",
+    "serve": "serving code",
+    "processors": "processor code",
+}
 
 
 def submit_pr(
@@ -592,6 +675,7 @@ def submit_pr(
     box: str | None = None,
     compiled: bool = False,
     load: bool = False,
+    extras: frozenset[str] | set[str] = frozenset(),
 ) -> dict:
     """Queue a PR bench for a member (browser, CLI token, or Slack's linked GitHub login), on a box (the default),
     with the compiled daily scenarios too when asked, and the from_pretrained ones when asked or when the PR touches
@@ -599,8 +683,10 @@ def submit_pr(
     if not PR.fullmatch(str(pr)):
         raise Error(400, "invalid_request")
     target = find_box(box)
+    if not set(extras) <= set(EXTRAS):
+        raise Error(400, "invalid_request")
     job = build_pr_job(
-        snapshot(), str(pr), pull_request(str(pr)), target, compiled, load
+        snapshot(), str(pr), pull_request(str(pr)), target, compiled, load, extras
     )
     still_member(user)
     db = store()
@@ -766,18 +852,28 @@ def slack(job: dict, text: str, *, thread: bool = True) -> str | None:
         return None
 
 
+def requester_mention(job: dict) -> str:
+    """The requester as a Slack mention when their GitHub login is linked to a Slack account, else the login."""
+    from transformersci.otel import slack_accounts
+
+    try:
+        return slack_accounts.mention(job["requester"])
+    except Exception:  # noqa: BLE001 -- a lookup failure must not stop the announcement
+        return job["requester"]
+
+
 def announce(db: Store, job: dict) -> None:
     if job.get("kind") == "pr":
         text = (
             f"*PR bench: <https://github.com/{REPO}/pull/{job['pr']}|#{job['pr']}> {job['title']}*, "
-            f"requested by {job['requester']}\n`{job['head'][:10]}` against its merge-base with main, "
+            f"requested by {requester_mention(job)}\n`{job['head'][:10]}` against its merge-base with main, "
             f"{scenarios_text(job)} on {box_label(job)} · <{job_url(job)}|job page>"
         )
         if ts := slack(job, text, thread=False):
             db.set_slack_ts(job["id"], ts)
         return
     text = (
-        f"*Bisect: {job['model']} · {job['scenario_label']} · {job['gpu']}*, requested by {job['requester']}\n"
+        f"*Bisect: {job['model']} · {job['scenario_label']} · {job['gpu']}*, requested by {requester_mention(job)}\n"
         f"{job['good_date']} → {job['bad_date']}: e2e {job['expected']:+.2f}% "
         f"(`{job['good'][:10]}`..`{job['bad'][:10]}`) on {box_label(job)} · <{job_url(job)}|job page>"
     )
@@ -938,12 +1034,14 @@ def handle_pr(handler, method: str, tail: str, query: str) -> None:
         if method == "POST" and not tail:
             user = requester(handler)
             data = body(handler, 1024)
+            every = data.get("all") is True
             created = submit_pr(
                 str(data.get("pr", "")),
                 user,
                 str(data.get("box") or "") or None,
-                data.get("compile") is True,
-                data.get("load") is True,
+                every or data.get("compile") is True,
+                every or data.get("load") is True,
+                frozenset(k for k in EXTRAS if every or data.get(k) is True),
             )
             handler._reply_json(201, {"id": created["id"], "url": job_path(created)})
         elif method == "GET" and ID.fullmatch(tail):
@@ -1274,7 +1372,7 @@ def queue_page(
     body += (
         '<p class="meta">Each bench box runs its jobs one at a time: its daily benchmark at 03:00 UTC first, then '
         "bisects from the Daily main charts and PR benches (<code>tperf bench &lt;PR&gt; [--box NAME]</code>, "
-        f"<code>/askserge bench &lt;PR&gt; [box]</code>). Up to {MAX_PENDING} jobs wait or run per box.</p>"
+        f"<code>/askserge bench &lt;PR&gt; [box] [compile] [load] [tp] [serve] [processors] [all]</code>). Up to {MAX_PENDING} jobs wait or run per box.</p>"
     )
     for b in boxes():
         mine = lambda jobs: [j for j in jobs if j["box"] == b["name"]]  # noqa: B023
