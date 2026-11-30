@@ -371,6 +371,103 @@ def test_a_compile_pr_bench_adds_the_compiled_daily_scenarios(pr_service):
     assert job["scenarios"][1]["scenario"] == COMPILED["bisect"]["config"]
 
 
+def test_a_load_pr_bench_adds_the_from_pretrained_scenarios(pr_service):
+    h = Handler("/benchmarks/pr-bench", {"pr": 123, "load": True})
+    assert bisect.handle(h, "POST") and h.reply[0] == 201
+    job = bisect.store().get(h.reply[1]["id"])
+    assert job["loading"] == "asked"
+    assert [s["series"] for s in job["scenarios"]] == [
+        "gemma-fa2",
+        "load:google/gemma-3-1b-it",
+        "load:Qwen/Qwen3-1.7B-FP8",
+    ]
+    load = job["scenarios"][1:]
+    assert all(
+        s["metric"] == "load" and s["bench_args"] == bisect.LOAD_BENCH_ARGS
+        for s in load
+    )
+    assert all(s["scenario"] == {"attn_implementation": "sdpa"} for s in load)
+    assert "metric" not in job["scenarios"][0]  # the daily ones stay on the job's e2e
+    assert "1 daily scenarios + 2 from_pretrained on" in pr_service[0][1]
+
+
+def test_a_pr_touching_the_loading_code_gets_the_from_pretrained_scenarios(
+    pr_service, monkeypatch
+):
+    monkeypatch.setattr(
+        bisect,
+        "pull_request",
+        lambda pr: {"head": HEAD, "title": "Per-layer quantization", "loading": True},
+    )
+    _, reply = submit_pr()
+    job = bisect.store().get(reply["id"])
+    assert job["loading"] == "auto" and len(job["scenarios"]) == 3
+    assert "(the PR touches loading code)" in pr_service[0][1]
+    page = bisect.pr_page(job)
+    assert "from_pretrained · FP8 checkpoint" in page and "load time" in page
+
+
+def test_a_pr_not_touching_the_loading_code_runs_the_daily_scenarios_only(pr_service):
+    _, reply = submit_pr()
+    job = bisect.store().get(reply["id"])
+    assert job["loading"] is None and len(job["scenarios"]) == 1
+    assert "load time" not in bisect.pr_page(job)
+
+
+def test_loading_paths():
+    loading = [
+        "src/transformers/modeling_utils.py",
+        "src/transformers/core_model_loading.py",
+        "src/transformers/conversion_mapping.py",
+        "src/transformers/quantizers/quantizer_nvfp4.py",
+        "src/transformers/utils/quantization_config.py",
+        "src/transformers/integrations/finegrained_fp8.py",
+        "src/transformers/integrations/bitsandbytes.py",
+    ]
+    assert all(bisect.touches_loading([p]) for p in loading)
+    other = [
+        "src/transformers/integrations/flash_attention.py",
+        "src/transformers/models/llama/modeling_llama.py",
+        "docs/source/en/quantization/nvfp4.md",
+        "tests/quantization/finegrained_fp8/test_fp8.py",
+    ]
+    assert not bisect.touches_loading(other)
+
+
+def test_pr_files_pages_and_counts_renames(monkeypatch):
+    pages = {
+        1: [{"filename": f"docs/{i}.md"} for i in range(100)],
+        2: [
+            {
+                "filename": "src/new.py",
+                "previous_filename": "src/transformers/modeling_utils.py",
+            }
+        ],
+    }
+    calls = []
+
+    def github_json(url, token):
+        calls.append(url)
+        return pages[int(url.rsplit("page=", 1)[1])]
+
+    monkeypatch.setattr(bisect.auth, "github_json", github_json)
+    paths = bisect.pr_files("123", "t")
+    assert len(calls) == 2 and len(paths) == 102 and bisect.touches_loading(paths)
+
+    def broken(url, token):
+        raise bisect.URLError("down")
+
+    monkeypatch.setattr(bisect.auth, "github_json", broken)
+    assert bisect.pr_files("123", "t") is None
+
+
+def test_a_load_step_names_its_metric():
+    step = {"model": "Qwen/Qwen3-1.7B-FP8", "scenario": "from_pretrained · FP8 checkpoint",
+            "metric": "load", "change": 2.5, "ci": [1.2, 3.8], "verdict": "REGRESSION"}  # fmt: skip
+    assert ": load +2.50% [+1.20, +3.80] → REGRESSION" in bisect.describe_step(step)
+    assert ": +2.50%" in bisect.describe_step({**step, "metric": "e2e"})
+
+
 def test_a_pr_bench_never_takes_a_scenario_the_worker_cannot_match(
     pr_service, monkeypatch
 ):
@@ -435,6 +532,9 @@ def test_slack_bench_queues_for_the_linked_login(pr_service):
     reply = slack_commands.bench("124 compile", "member", "https://dash")
     assert "2 daily scenarios, compiled included" in reply
     assert bisect.store().recent()[0]["compiled"] is True
+    reply = slack_commands.bench("125 load", "member", "https://dash")
+    assert "1 daily scenarios + 2 from_pretrained against main" in reply
+    assert bisect.store().recent()[0]["loading"] == "asked"
 
 
 def test_a_running_bisect_turns_the_button_into_a_link_to_its_page(service):
