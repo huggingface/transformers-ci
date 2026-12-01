@@ -164,6 +164,19 @@ jobs:
         run: |
           python3 -m pip install --no-cache-dir git+https://github.com/huggingface/accelerate@main#egg=accelerate
 
+      # torch 2.16 RC1 is on the test channel (torch only: no torchvision / torchaudio / torchcodec RC yet,
+      # so the image's versions are kept). openvino 2026.5.0 breaks many `test_openvino_export*` tests (see #51579).
+      - name: Install torch 2.16 RC and openvino 2026.4.1
+        working-directory: /transformers
+        run: |
+          python3 -m pip install --no-cache-dir "torch==2.16.0" --index-url https://download.pytorch.org/whl/test/cu132
+          python3 -m pip install --no-cache-dir "openvino==2026.4.1"
+          python3 -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.__version__.startswith('2.16.0')"
+          python3 -c "import openvino; print(openvino.__version__); assert openvino.__version__.startswith('2026.4.1')"
+          python3 -c "import torch, torchvision; b = torch.tensor([[0., 0., 1., 1.]], device='cuda'); print(torchvision.__version__, torchvision.ops.nms(b, torch.ones(1, device='cuda'), 0.5))" || echo "WARNING: torchvision ops broken with torch 2.16 RC"
+          python3 -c "import torchaudio; print(torchaudio.__version__)" || echo "WARNING: torchaudio import failed"
+          python3 -c "import torchcodec; print(torchcodec.__version__)" || echo "WARNING: torchcodec import failed"
+
       - name: NVIDIA-SMI
         run: |
           nvidia-smi
