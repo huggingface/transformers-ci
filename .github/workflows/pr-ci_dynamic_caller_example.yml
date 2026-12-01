@@ -758,7 +758,10 @@ jobs:
       - tests_expert_parallel_ci
       - tests_fsdp_ci
       - tests_peft_integration
-    if: always()
+    # Not `always()`: a run cancelled by a concurrency group (`cancel-in-progress`) only releases the group once its
+    # `always()` jobs have finished, so the newer run of the same group would wait for this job. Results of a cancelled
+    # run are not needed.
+    if: ${{ !cancelled() }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
