@@ -60,7 +60,7 @@ jobs:
       run_tests_training_ci:     ${{ steps.check.outputs.run_tests_training_ci }}
       run_tests_tensor_parallel_ci:     ${{ steps.check.outputs.run_tests_tensor_parallel_ci }}
       run_tests_expert_parallel_ci:     ${{ steps.check.outputs.run_tests_expert_parallel_ci }}
-      run_tests_context_parallel_ci:     ${{ steps.check.outputs.run_tests_context_parallel_ci }}
+      run_tests_sequence_parallel_ci:     ${{ steps.check.outputs.run_tests_sequence_parallel_ci }}
       run_tests_fsdp_ci:         ${{ steps.check.outputs.run_tests_fsdp_ci }}
       run_tests_peft_integration:   ${{ steps.check.outputs.run_tests_peft_integration }}
       # Whether the PR touches anything the model integration contracts select on.
@@ -163,7 +163,7 @@ jobs:
                      pipelines_torch tests_custom_tokenizers \
                      tests_exotic_models tests_repo_utils tests_non_model \
                      tests_training_ci tests_tensor_parallel_ci tests_expert_parallel_ci \
-                     tests_context_parallel_ci tests_fsdp_ci tests_peft_integration; do
+                     tests_sequence_parallel_ci tests_fsdp_ci tests_peft_integration; do
             FILE="test_preparation/${job}_test_list.txt"
             if [ -f "$FILE" ] && [ -s "$FILE" ]; then
               echo "run_${job}=true" >> $GITHUB_OUTPUT
@@ -197,7 +197,7 @@ jobs:
                      pipelines_torch tests_custom_tokenizers \
                      tests_exotic_models tests_repo_utils tests_non_model \
                      tests_training_ci tests_tensor_parallel_ci tests_expert_parallel_ci \
-                     tests_context_parallel_ci tests_fsdp_ci tests_peft_integration; do
+                     tests_sequence_parallel_ci tests_fsdp_ci tests_peft_integration; do
             FILE="test_preparation/${job}_test_list.txt"
             if [ -f "$FILE" ]; then
               echo "$FILE: $(grep -c '' "$FILE") lines"
@@ -513,7 +513,7 @@ jobs:
       job_name:          "tests_torch"
       docker_image:      "huggingface/transformers-torch-light"
       parallelism:       8
-      marker:            "not (generate or is_training_test or is_tensor_parallel_test or is_expert_parallel_test or is_context_parallel_test or is_fsdp_test)"
+      marker:            "not (generate or is_training_test or is_tensor_parallel_test or is_expert_parallel_test or is_sequence_parallel_test or is_fsdp_test)"
       use_dev_image:     ${{ needs.test-preparation.outputs.use_dev_image == 'true' }}
     secrets: inherit
       # install_steps, pytest_num_workers, etc. → all defaults
@@ -681,19 +681,19 @@ jobs:
       use_dev_image:       ${{ needs.test-preparation.outputs.use_dev_image == 'true' }}
     secrets: inherit
 
-  # Origin: context_parallel_ci_job in .circleci/create_circleci_config.py
-  tests_context_parallel_ci:
+  # Origin: sequence_parallel_ci_job in .circleci/create_circleci_config.py
+  tests_sequence_parallel_ci:
     needs: [test-preparation, quality_gate]
     if: ${{ !cancelled() && needs.quality_gate.result == 'success'
-         && needs.test-preparation.outputs.run_tests_context_parallel_ci == 'true' }}
+         && needs.test-preparation.outputs.run_tests_sequence_parallel_ci == 'true' }}
     uses: ./.github/workflows/pr-ci_reusable_test_job.yml
     with:
-      job_name:            "tests_context_parallel_ci"
+      job_name:            "tests_sequence_parallel_ci"
       docker_image:        "huggingface/transformers-torch-light"
       parallelism:         8
       install_steps:       "uv pip install -e ."
-      marker:              "is_context_parallel_test"
-      run_context_parallel_tests: true
+      marker:              "is_sequence_parallel_test"
+      run_sequence_parallel_tests: true
       use_dev_image:       ${{ needs.test-preparation.outputs.use_dev_image == 'true' }}
     secrets: inherit
 
@@ -773,7 +773,7 @@ jobs:
       - tests_training_ci
       - tests_tensor_parallel_ci
       - tests_expert_parallel_ci
-      - tests_context_parallel_ci
+      - tests_sequence_parallel_ci
       - tests_fsdp_ci
       - tests_peft_integration
     if: always()
@@ -849,7 +849,7 @@ jobs:
       - tests_training_ci
       - tests_tensor_parallel_ci
       - tests_expert_parallel_ci
-      - tests_context_parallel_ci
+      - tests_sequence_parallel_ci
       - tests_fsdp_ci
       - tests_peft_integration
       # Stage 3
