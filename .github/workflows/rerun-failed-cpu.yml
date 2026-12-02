@@ -94,7 +94,7 @@ jobs:
           # Copied from pr-ci_dynamic_caller_example.yml; keep in step with it.
           LIGHT = "huggingface/transformers-torch-light"
           ENVIRONMENTS = {
-              "tests_torch": {"image": LIGHT, "marker": "not (generate or is_training_test or is_tensor_parallel_test or is_fsdp_test)"},
+              "tests_torch": {"image": LIGHT, "marker": "not (generate or is_training_test or is_tensor_parallel_test or is_expert_parallel_test or is_context_parallel_test or is_fsdp_test)"},
               "tests_generate": {"image": LIGHT, "marker": "generate"},
               "tests_tokenization": {"image": LIGHT},
               "tests_processors": {"image": LIGHT},
