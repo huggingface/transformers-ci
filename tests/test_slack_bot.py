@@ -102,6 +102,62 @@ def test_queue_deduplication_owner_and_identity(commands):
     assert len(calls) == 1
 
 
+def test_bench_pr_queues_a_pr_bench_for_the_linked_identity(commands):
+    calls = []
+    commands["text"] = ["bench-pr 49542"]
+    slack_commands.queue(
+        commands, b"bench", lambda *args: calls.append(args) or "queued"
+    )
+    assert calls[0][:3] == ("bench", "49542", "maintainer")
+    texts = ["bench 49544 compile", "bench 49545 small compile", "bench 49547 load",
+             "bench 49548 small compile load", "bench 49550 tp", "bench 49551 serve processors",
+             "bench 49552 small compile load tp serve processors all"]  # fmt: skip
+    for i, text in enumerate(texts):
+        commands["text"] = [text]
+        slack_commands.queue(
+            commands, f"c{i}".encode(), lambda *args: calls.append(args) or "queued"
+        )
+    assert [c[1] for c in calls[1:]] == [t.split(" ", 1)[1] for t in texts]
+    calls.clear()
+    for i, text in enumerate(
+        ["bench 49546 small tiny", "bench 49549 load load", "bench 49553 tp tp"]
+    ):
+        commands["text"] = [text]  # two boxes, a repeated option: not a command
+        slack_commands.queue(
+            commands, f"x{i}".encode(), lambda *args: calls.append(args)
+        )
+    assert not calls
+    calls.append(None)
+    commands["user_id"] = ["U2"]  # no linked GitHub account
+    commands["text"] = ["bench-pr 49543"]
+    assert "no configured GitHub identity" in slack_commands.queue(
+        commands, b"bench2", lambda *args: calls.append(args)
+    )
+    assert len(calls) == 1
+
+
+def test_bench_passes_its_options_to_the_pr_bench(monkeypatch):
+    from transformersci.benchmarks import bisect
+
+    calls = []
+    monkeypatch.setattr(bisect, "enabled", lambda: True)
+    monkeypatch.setattr(bisect, "submit_pr", lambda *args: calls.append(args) or {"id": "j", "kind": "pr",
+                        "box": "big", "scenarios": [], "pr": 1})  # fmt: skip
+    monkeypatch.setattr(bisect, "box_label", lambda job: "box")
+    monkeypatch.setattr(bisect, "scenarios_text", lambda job: "n scenarios")
+    slack_commands.bench("49550 small tp processors", "maintainer", "https://d")
+    assert calls[-1] == (
+        "49550",
+        {"login": "maintainer"},
+        "small",
+        False,
+        False,
+        frozenset({"tp", "processors"}),
+    )
+    slack_commands.bench("49551 all", "maintainer", "https://d")
+    assert calls[-1][2:] == (None, True, True, frozenset(bisect.EXTRAS))
+
+
 def test_queue_rate_limit_and_failures(commands):
     def broken(*args):
         raise RuntimeError("internal secret")

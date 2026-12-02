@@ -13,10 +13,10 @@ dependencies = []
 [project.optional-dependencies]
 contracts = [
   "huggingface_hub>=0.25",
-  # PINNED: run-model-contracts is `tmic check` plus telemetry, so this commit IS
+  # PINNED: run-model-contracts is `tmic check` plus telemetry, so this release IS
   # the contracts runner PR CI uses (selection, comparison, known failures).
   # transformers-mic needs Python >=3.11; the Transformers CI image is 3.11.
-  "transformers-mic @ git+https://github.com/huggingface/transformers-mic@cbe683284c860d2c4a9a6bf6182174e6323bf2d1 ; python_version >= '3.11'",
+  "transformers-mic==0.1.4 ; python_version >= '3.11'",
 ]
 
 agentic = [
@@ -45,6 +45,11 @@ otel = [
 pytest-plugin = [
   "psutil",
   "pytest>=8.0",
+]
+benchmarks = [
+  # Shared analysis with the performance Space (daily series and paired A/B CIs).
+  # The HTTP server stays stdlib-only; only the snapshot refresher needs this extra.
+  "transformers-perf[dashboard] @ https://github.com/huggingface/transformers-perf/archive/c1b4b1d5134a0a860bd65e8f895aef8ac8267295.zip ; python_version >= '3.11'",
 ]
 publish = [
   "huggingface_hub[cli,hf_xet]",
@@ -79,6 +84,8 @@ dev = [
 [project.scripts]
 run-model-contracts = "transformersci.contracts.run:main"
 report-model-contracts = "transformersci.contracts.report:main"
+gate-model-contracts = "transformersci.contracts.gate:main"
+record-mic-reconcile = "transformersci.contracts.record_mic_reconcile:main"
 configure-ci-otel = "transformersci.otel.cli:main"
 report-ci-failure = "transformersci.otel.report_failure:main"
 report-ci-start = "transformersci.otel.report_start:main"

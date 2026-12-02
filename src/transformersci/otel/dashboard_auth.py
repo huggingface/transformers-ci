@@ -27,7 +27,7 @@ COOKIE = "__Host-tci_session"
 STATE_COOKIE = "__Host-tci_oauth"
 SESSION_SECONDS = 8 * 3600
 DEVICE_SECONDS = 900
-SCOPES = "profile:read mic:read mic:submit"
+SCOPES = "profile:read mic:read mic:submit bench:submit"
 
 
 class AuthError(Exception):
@@ -366,7 +366,8 @@ class NoRedirect(HTTPRedirectHandler):
         raise AuthError(502, "unexpected_github_redirect")
 
 
-def github_json(url, *, data=None, token=None):
+def github_json(url, *, data=None, token=None, limit=65536):
+    """GitHub's JSON answer to url, reading at most limit bytes (a longer answer fails to parse: ValueError)."""
     headers = {"Accept": "application/json", "User-Agent": "transformers-ci-dashboard"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -381,7 +382,7 @@ def github_json(url, *, data=None, token=None):
     with build_opener(
         ProxyHandler({"https": proxy} if proxy else {}), NoRedirect()
     ).open(request, timeout=15) as response:
-        result = json.loads(response.read(65536))
+        result = json.loads(response.read(limit))
     if not isinstance(result, (dict, list)) or "error" in result:
         raise AuthError(401, "github_authorization_failed")
     return result
@@ -482,12 +483,25 @@ def handle(handler, method):
         cfg = config()
         if path in ("/profile", "/auth/cli", "/profile/app.js") and method == "GET":
             asset = "profile.js" if path.endswith("app.js") else "profile.html"
+            body = Path(__file__).with_name(asset).read_bytes()
+            if asset.endswith("html"):
+                from transformersci.otel import dashboard_ui
+
+                theme = "light" if query.get("theme", [""])[0] == "light" else "dark"
+                body = body.replace(
+                    b'data-theme="dark"', f'data-theme="{theme}"'.encode()
+                )
+                body = body.replace(b"__DASHBOARD_CSS__", dashboard_ui.CSS.encode())
+                body = body.replace(
+                    b"__DASHBOARD_HEADER__",
+                    dashboard_ui.header("Profile", theme).encode(),
+                )
             handler._send(
                 200,
                 "text/javascript"
                 if asset.endswith("js")
                 else "text/html; charset=utf-8",
-                Path(__file__).with_name(asset).read_bytes(),
+                body,
                 headers=headers,
             )
             return True
@@ -561,7 +575,7 @@ def handle(handler, method):
             send(200, profile)
         elif path == "/auth/device" and method == "POST":
             body = _body(handler)
-            if body.get("client_id") != "tmic":
+            if body.get("client_id") not in ("tmic", "tperf"):
                 raise AuthError(400, "invalid_client")
             result = db.device()
             result["verification_uri"] = cfg.url + "/auth/cli"

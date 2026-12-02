@@ -175,6 +175,35 @@ tempo:
 #------------------------------------------------------------------------------
 traceExporter:
   replicas: 1
+  benchmarks:
+    enabled: false
+    dataset: hf-internal-testing/transformers-perf
+    refreshSeconds: 900
+    # CONNECT proxy for Hub, GitHub and package downloads when public egress is blocked.
+    proxy: ""
+    # Dedicated allowlisted HTTPS proxy; avoids extending Serge's shared proxy.
+    egress:
+      enabled: false
+      image: ghcr.io/huggingface/serge-egress:sha-b251e5c
+    resources:
+      requests:
+        cpu: 50m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
+    # "Bisect" buttons on /benchmarks/main: jobs queued here, run by `tperf bisect worker` on the bench host, which
+    # polls with secrets.keys.benchmarkBisectToken. Requires auth (members only) and runStore (the job store).
+    bisect:
+      enabled: false
+      # Slack channel id for job messages (the bot must be a member); empty: no Slack posts.
+      slackChannel: ""
+      # Bench boxes, each running `tperf bisect worker` with its own token (an Infisical key of secrets.name):
+      #   - {name: g5-48xl, label: "g5.48xlarge · 8× A10G", instanceType: g5.48xlarge, default: true,
+      #      tokenKey: benchmark-bisect-token}
+      # name: [a-z0-9-], the box's id in requests and `tperf deploy --box`; instanceType matches daily series to the
+      # box that ran them. bisect: true sends every bisect to that box (else a series' own box). Empty: one box,
+      # "default", whose token is secrets.keys.benchmarkBisectToken.
+      boxes: []
   slack:
     enabled: false
     publicUrl: ""
@@ -201,7 +230,7 @@ traceExporter:
     # Optional CONNECT proxy for github.com and api.github.com.
     githubProxy: ""
   # Read-only related-issue search. Empty disables lookups; the panel reports
-  # unavailable. Adapter targets Relore 0.3.18; verify compatibility on upgrades.
+  # unavailable. Adapter targets Relore 0.3.20; verify compatibility on upgrades.
   relore:
     url: http://ghlore.ghlore.svc.cluster.local
   # WDYT? on the Test page: one direct LLM call per (trace, test), for signed-in
@@ -419,7 +448,7 @@ grafana:
   replicas: 1
   image:
     repository: grafana/grafana
-    tag: "13.2.5"
+    tag: "13.2.6"
     pullPolicy: IfNotPresent
 
   # Alert-notification email via Amazon SES (us-east-1). user/password are SES SMTP
@@ -722,6 +751,8 @@ secrets:
     # Bearer token for serge's /dashboard/* API ("Re-run failed tests"); the
     # same value is DASHBOARD_API_TOKEN in Infisical /serge. Optional.
     sergeDashboardToken: serge-dashboard-token
+    # Bearer token of the bench host's `tperf bisect worker`. Optional (bisect jobs are never claimed without it).
+    benchmarkBisectToken: benchmark-bisect-token
   placeholder:
     # Only used when secrets.create is true
     traceApiKey: ""
