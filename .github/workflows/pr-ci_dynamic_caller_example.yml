@@ -843,6 +843,9 @@ jobs:
     # Without `if: always()` this job would be skipped on upstream failure, and
     # GitHub treats a missing/skipped required check as "passing" — defeating the
     # whole purpose.
+    # Keep `always()` here, not `!cancelled()` (unlike `collection`): a cancelled run
+    # must still report this check as failed, otherwise a run cancelled by hand would
+    # count as passing.
     if: always()
     steps:
       - name: Decide pass or fail
