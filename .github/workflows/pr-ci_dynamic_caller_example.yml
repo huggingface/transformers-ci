@@ -758,7 +758,10 @@ jobs:
       - tests_expert_parallel_ci
       - tests_fsdp_ci
       - tests_peft_integration
-    if: always()
+    # Not `always()`: a run cancelled by a concurrency group (`cancel-in-progress`) only releases the group once its
+    # `always()` jobs have finished, so the newer run of the same group would wait for this job. Results of a cancelled
+    # run are not needed.
+    if: ${{ !cancelled() }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -840,6 +843,9 @@ jobs:
     # Without `if: always()` this job would be skipped on upstream failure, and
     # GitHub treats a missing/skipped required check as "passing" — defeating the
     # whole purpose.
+    # Keep `always()` here, not `!cancelled()` (unlike `collection`): a cancelled run
+    # must still report this check as failed, otherwise a run cancelled by hand would
+    # count as passing.
     if: always()
     steps:
       - name: Decide pass or fail
