@@ -691,6 +691,7 @@ jobs:
       job_name:            "tests_sequence_parallel_ci"
       docker_image:        "huggingface/transformers-torch-light"
       parallelism:         8
+      pytest_num_workers:  4
       install_steps:       "uv pip install -e ."
       marker:              "is_sequence_parallel_test"
       run_sequence_parallel_tests: true
