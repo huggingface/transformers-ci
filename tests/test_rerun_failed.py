@@ -263,16 +263,26 @@ def test_workflow_python_steps_compile(workflow: str) -> None:
 
 def test_workflow_allowlists_match_the_exporter() -> None:
     cpu_plan = _python_steps("rerun-failed-cpu.yml")[0]
-    namespace: dict = {}
-    exec(cpu_plan.split("NODEID =", 1)[0], namespace)
-    assert set(namespace["ENVIRONMENTS"]) == rerun_failed.CPU_JOBS
+    cpu_namespace: dict = {}
+    exec(cpu_plan.split("NODEID =", 1)[0], cpu_namespace)
+    environments = cpu_namespace["ENVIRONMENTS"]
+    assert set(environments) == rerun_failed.CPU_JOBS
     gpu_plan = _python_steps("rerun-failed-gpu.yml")[0]
-    namespace = {}
+    namespace: dict = {}
     exec(gpu_plan.split("NODEID =", 1)[0], namespace)
     assert set(namespace["JOBS"]) == rerun_failed.GPU_JOBS
     assert namespace["RUNNERS"] == rerun_failed.GPU_RUNNERS
-    caller = (ROOT / ".github/workflows/pr-ci_dynamic_caller_example.yml").read_text()
+    caller_path = ROOT / ".github/workflows/pr-ci_dynamic_caller_example.yml"
+    caller = caller_path.read_text()
     assert set(re.findall(r'job_name:\s+"(\w+)"', caller)) == rerun_failed.CPU_JOBS
+    # Each caller job's marker must match the allowlist the rerun workflow runs it
+    # with, so a rerun reproduces exactly the selection PR CI made.
+    for job in yaml.safe_load(caller)["jobs"].values():
+        job_name = job.get("with", {}).get("job_name")
+        if job_name:
+            assert job["with"].get("marker", "") == environments[job_name].get(
+                "marker", ""
+            ), job_name
 
 
 def test_no_node_id_reaches_a_shell() -> None:
