@@ -13,6 +13,7 @@ import gzip
 import json
 import os
 import re
+import socket
 from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any
@@ -23,7 +24,9 @@ from urllib.request import Request, urlopen
 DEFAULT_URL = "https://transformers-ci.huggingface.cool"
 DEFAULT_REPOSITORY = "huggingface/transformers"
 USER_AGENT = "transformers-ci-mcp"
-TIMEOUT_SECONDS = 120.0
+# A cold /failure/history search takes ~15-30s and is cached server-side once it
+# finishes, even when this client has given up: fail fast and say "retry".
+TIMEOUT_SECONDS = float(os.getenv("TCI_DASHBOARD_TIMEOUT") or 45)
 # merge_queue.MAX_NODEIDS on the server.
 MAX_QUEUE_NODEIDS = 60
 TRACE_ID = re.compile(r"[0-9a-fA-F]{1,32}")
@@ -36,19 +39,33 @@ class DashboardError(Exception):
 Fetch = Callable[[str], tuple[int, str, bytes]]
 
 
-def _urlopen_fetch(url: str) -> tuple[int, str, bytes]:
+def _timed_out(timeout: float) -> DashboardError:
+    return DashboardError(
+        f"the dashboard did not answer within {timeout:.0f}s. A cold test history "
+        "search can take that long and is cached once it finishes: retry in a "
+        "minute, or raise TCI_DASHBOARD_TIMEOUT"
+    )
+
+
+def _urlopen_fetch(
+    url: str, timeout: float = TIMEOUT_SECONDS
+) -> tuple[int, str, bytes]:
     request = Request(
         url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
     )
     try:
-        with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with urlopen(request, timeout=timeout) as response:
             body = response.read()
             if response.headers.get("Content-Encoding") == "gzip":
                 body = gzip.decompress(body)
             return response.status, response.headers.get("Content-Type", ""), body
     except HTTPError as error:
         return error.code, error.headers.get("Content-Type", ""), error.read()
-    except (URLError, TimeoutError, OSError) as error:
+    except (TimeoutError, socket.timeout) as error:
+        raise _timed_out(timeout) from error
+    except (URLError, OSError) as error:
+        if isinstance(getattr(error, "reason", None), (TimeoutError, socket.timeout)):
+            raise _timed_out(timeout) from error
         raise DashboardError(f"could not reach the dashboard: {error}") from error
 
 
@@ -116,6 +133,7 @@ def truncate(text: str, max_chars: int) -> dict[str, Any]:
     }
 
 
+_ELIDED = re.compile(r"\[\d+ chars\]")
 _UNITTEST_NE = re.compile(r"^(?:AssertionError: )?(?P<a>.+?) != (?P<b>.+?)$", re.DOTALL)
 _PYTEST_EQ = re.compile(
     r"^(?:AssertionError: )?assert (?P<a>.+?) == (?P<b>.+?)$", re.DOTALL
@@ -156,22 +174,102 @@ def parse_assertion(message: str) -> dict[str, Any] | None:
     ):
         found = pattern.match(first)
         if found:
-            return {
+            parsed = {
                 "kind": kind,
                 "actual": found.group("a").strip(),
                 "expected": found.group("b").strip(),
                 "note": "positional: left side is the first argument (by transformers "
                 "convention the actual output), right side the expected value",
             }
+            if _ELIDED.search(parsed["actual"] + parsed["expected"]):
+                # unittest shortens long values to "[14 chars]"; its diff below
+                # carries them whole: "- " lines are the first argument, "+ "
+                # lines the second, "  " lines shared, "? " lines markers.
+                full = _from_diff(text)
+                if full:
+                    parsed["actual"], parsed["expected"] = full
+                    parsed["from_diff"] = True
+                    parsed["note"] += (
+                        "; rebuilt in full from unittest's diff (string values "
+                        "appear without their quotes)"
+                    )
+                else:
+                    parsed["elided"] = True
+                    parsed["note"] += (
+                        "; unittest elided part of the values ([N chars]): read "
+                        "the full lines from exception_message"
+                    )
+            return parsed
     return None
 
 
+def _from_diff(text: str) -> tuple[str, str] | None:
+    lines = text.split("\n")[1:]
+    if not any(line.startswith(("- ", "+ ")) for line in lines):
+        return None
+    actual = [line[2:] for line in lines if line.startswith(("- ", "  "))]
+    expected = [line[2:] for line in lines if line.startswith(("+ ", "  "))]
+    return "\n".join(actual), "\n".join(expected)
+
+
+def expectations_key(device: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Add transformers' Expectations key, (device_type, (major, minor))."""
+    if not device:
+        return device
+    version = device.get("major_minor")
+    if device.get("type") in ("cuda", "rocm") and version:
+        major, minor = version
+        device["expectations_key"] = [device["type"], [major, minor]]
+        device["expectations_key_python"] = f'("{device["type"]}", ({major}, {minor}))'
+    return device
+
+
+def output_periods(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Distinct failure outputs across runs, newest first: what changed when.
+
+    Keyed on the parsed actual value when the message has one, else the whole
+    message, so the same wrong output on every run reads as one period (steady
+    drift) and alternating outputs as several (flaky or drifting).
+    """
+    periods: dict[str, dict[str, Any]] = {}
+    for run in runs:
+        message = run.get("exception_message")
+        if not message:
+            continue
+        parsed = run.get("parsed") or {}
+        key = parsed.get("actual") or message
+        period = periods.get(key)
+        if period is None:
+            period = periods[key] = {
+                "actual": key,
+                "expected": parsed.get("expected"),
+                "runs": 0,
+                "first_seen": run["started_at"],
+                "last_seen": run["started_at"],
+                "devices": [],
+                "example_trace_id": run.get("trace_id"),
+            }
+        period["runs"] += 1
+        period["first_seen"] = min(period["first_seen"], run["started_at"])
+        period["last_seen"] = max(period["last_seen"], run["started_at"])
+        device = (run.get("device") or {}).get("expectations_key_python")
+        if device and device not in period["devices"]:
+            period["devices"].append(device)
+    return sorted(periods.values(), key=lambda p: p["last_seen"], reverse=True)
+
+
 class DashboardClient:
-    def __init__(self, base_url: str | None = None, fetch: Fetch | None = None):
+    def __init__(
+        self,
+        base_url: str | None = None,
+        fetch: Fetch | None = None,
+        timeout: float | None = None,
+    ):
         self.base_url = (
             base_url or os.getenv("TCI_DASHBOARD_URL") or DEFAULT_URL
         ).rstrip("/")
-        self._fetch = fetch or _urlopen_fetch
+        self.timeout = timeout or TIMEOUT_SECONDS
+        self._fetch = fetch or (lambda url: _urlopen_fetch(url, self.timeout))
 
     # -- transport ---------------------------------------------------------
 
@@ -274,13 +372,12 @@ class DashboardClient:
         run_id: str | None = None,
         max_chars: int = 30000,
     ) -> dict[str, Any]:
+        resolved = "trace_id"
         if not trace_id:
-            if not run_id:
-                raise ValueError("give a trace_id or a run_id")
-            trace_id = self._trace_for_run(test_nodeid, run_id)
+            trace_id, resolved = self._trace_for_run(test_nodeid, run_id)
         params = self._test_params(trace_id, test_nodeid)
         content_type, body = self.get_raw("/failure", {**params, "format": "json"})
-        result: dict[str, Any] = {**params}
+        result: dict[str, Any] = {**params, "resolved_from": resolved}
         if "json" in content_type:
             data = json.loads(body)
             details = data.get("details") or []
@@ -301,6 +398,7 @@ class DashboardClient:
             for key in ("environment", "device"):
                 if key in data:
                     result[key] = data[key]
+            result["device"] = expectations_key(result.get("device"))
         else:
             # A server from before ?format=json: fall back to the page's text.
             result["traceback_text"] = truncate(
@@ -319,16 +417,27 @@ class DashboardClient:
         result["dashboard_url"] = self.url("/test", params)
         return result
 
-    def _trace_for_run(self, test_nodeid: str, run_id: str) -> str:
-        history = self.test_history(test_nodeid, days=14, run_id=run_id)
-        runs = history.get("runs") or []
-        if not runs:
-            raise DashboardError(
-                f"no trace of {test_nodeid} in run {run_id} in the last 14 days "
-                "(Tempo keeps about two weeks)"
-            )
-        failed = [r for r in runs if r.get("outcome") != "passed"]
-        return (failed or runs)[0]["trace_id"]
+    def _trace_for_run(self, test_nodeid: str, run_id: str | None) -> tuple[str, str]:
+        """(trace_id, how it was found). No run_id: the latest failing run."""
+        if not run_id:
+            runs = self.test_history(test_nodeid, days=7).get("runs") or []
+            failed = [r for r in runs if r.get("outcome") != "passed"]
+            if not failed:
+                raise DashboardError(
+                    f"no failing run of {test_nodeid} in the last 7 days "
+                    f"({len(runs)} runs seen); pass a run_id or trace_id"
+                )
+            return failed[0]["trace_id"], "latest failing run in the last 7 days"
+        # Most questions are about a recent run: a short search is much cheaper.
+        for days in (3, 14):
+            runs = self.test_history(test_nodeid, days=days, run_id=run_id).get("runs")
+            if runs:
+                failed = [r for r in runs if r.get("outcome") != "passed"]
+                return (failed or runs)[0]["trace_id"], f"run {run_id}"
+        raise DashboardError(
+            f"no trace of {test_nodeid} in run {run_id} in the last 14 days "
+            "(Tempo keeps about two weeks)"
+        )
 
     def test_history(
         self,
@@ -355,6 +464,12 @@ class DashboardClient:
                 ) from error
             raise
         runs = data.get("runs") or []
+        for run in runs:
+            expectations_key(run.get("device"))
+            parsed = parse_assertion(run.get("exception_message") or "")
+            if parsed:
+                run["parsed"] = parsed
+        data["output_periods"] = output_periods(runs)
         data["total_runs"] = len(runs)
         data["runs"] = runs[: max(1, limit)]
         data["returned_runs"] = len(data["runs"])
