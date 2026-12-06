@@ -89,8 +89,6 @@ def test_failure_by_run_id_resolves_trace_and_parses():
 def test_failure_needs_a_key_and_validates():
     client, _ = make({})
     with pytest.raises(ValueError):
-        client.test_failure(NODE)
-    with pytest.raises(ValueError):
         client.test_failure(NODE, trace_id="not-hex")
 
 
@@ -194,3 +192,162 @@ def test_server_registers_read_only_tools():
         "project_health",
     } <= set(tools)
     assert all(t.annotations.read_only_hint for t in tools.values())
+
+
+def test_parse_rebuilds_elided_values_from_the_diff():
+    message = (
+        "'The [14 chars] two tabby cats lying[5 chars]' != "
+        "'The [14 chars] two cats lying[5 chars]'\n"
+        "- The image features two tabby cats lying here\n"
+        "?                       ------\n"
+        "+ The image features two cats lying here\n"
+    )
+    parsed = c.parse_assertion(message)
+    assert parsed["actual"] == "The image features two tabby cats lying here"
+    assert parsed["expected"] == "The image features two cats lying here"
+    assert parsed["from_diff"] is True
+    # No diff to rebuild from: say the values are cut.
+    parsed = c.parse_assertion(
+        "Lists differ: ['Sim[41 chars]light'] != ['Sim[41 chars]2.5 5']\n\nFirst differing"
+    )
+    assert parsed["elided"] is True
+    assert "elided" not in c.parse_assertion("'a' != 'b'")
+
+
+def test_expectations_key_is_the_transformers_tuple():
+    device = c.expectations_key(
+        {"type": "cuda", "major_minor": [8, 6], "gpu": "NVIDIA A10G"}
+    )
+    assert device["expectations_key"] == ["cuda", [8, 6]]
+    assert device["expectations_key_python"] == '("cuda", (8, 6))'
+    assert "expectations_key" not in c.expectations_key(
+        {"type": "unknown", "major_minor": None}
+    )
+    assert c.expectations_key(None) is None
+
+
+def history_payload(runs):
+    return (200, {"runs": runs})
+
+
+def run(outcome, started, trace, message=""):
+    row = {
+        "outcome": outcome,
+        "started_at": started,
+        "trace_id": trace,
+        "device": {"type": "cuda", "major_minor": [8, 6]},
+    }
+    if message:
+        row["exception_message"] = message
+    return row
+
+
+def test_history_groups_output_periods_and_adds_device_keys():
+    client, _ = make(
+        {
+            "/failure/history": history_payload(
+                [
+                    run("failed", 30, "3" * 32, "'calm' != 'stretch'"),
+                    run("failed", 20, "2" * 32, "'calm' != 'stretch'"),
+                    run("passed", 15, "1" * 32),
+                    run("failed", 10, "0" * 32, "'waves' != 'stretch'"),
+                ]
+            )
+        }
+    )
+    out = client.test_history(NODE)
+    periods = out["output_periods"]
+    assert [
+        (p["actual"], p["runs"], p["first_seen"], p["last_seen"]) for p in periods
+    ] == [
+        ("'calm'", 2, 20, 30),
+        ("'waves'", 1, 10, 10),
+    ]
+    assert periods[0]["devices"] == ['("cuda", (8, 6))']
+    assert out["runs"][0]["parsed"]["expected"] == "'stretch'"
+    assert out["runs"][0]["device"]["expectations_key"] == ["cuda", [8, 6]]
+
+
+def test_failure_without_run_uses_latest_failing_run():
+    client, fake = make(
+        {
+            "/failure/history": history_payload(
+                [run("passed", 30, "9" * 32), run("failed", 20, TRACE, "x")]
+            ),
+            "/failure": (200, {"found": True, "details": [{"exception_message": "x"}]}),
+            "/failure/context": (200, {}),
+            "/failure/markers": (200, {"markers": []}),
+        }
+    )
+    result = client.test_failure(NODE)
+    assert result["trace_id"] == TRACE
+    assert result["resolved_from"].startswith("latest failing run")
+    assert "days=7" in fake.urls[0] and "run_id" not in fake.urls[0]
+
+
+def test_failure_without_run_and_no_failure_says_so():
+    client, _ = make(
+        {"/failure/history": history_payload([run("passed", 1, "9" * 32)])}
+    )
+    with pytest.raises(c.DashboardError, match=r"no failing run .* \(1 runs seen\)"):
+        client.test_failure(NODE)
+
+
+def test_run_lookup_searches_three_days_before_fourteen():
+    client, fake = make({"/failure/history": history_payload([])})
+    with pytest.raises(c.DashboardError, match="last 14 days"):
+        client.test_failure(NODE, run_id="123")
+    assert ["days=3" in u for u in fake.urls] == [True, False]
+    assert "days=14" in fake.urls[1]
+
+
+def test_timeout_is_a_readable_error(monkeypatch):
+    import socket
+
+    def slow(request, timeout):
+        assert timeout == 7
+        raise socket.timeout("timed out")
+
+    monkeypatch.setattr(c, "urlopen", slow)
+    with pytest.raises(c.DashboardError, match="within 7s.*retry"):
+        c.DashboardClient("https://d.test", timeout=7).pr_labels(1)
+
+
+def test_cli_maps_commands_to_the_client(capsys):
+    from transformersci.mcp import cli
+
+    client, fake = make(
+        {
+            "/summary/pr": (200, {"latest_run": None}),
+            "/pr-ci-view/data": (200, {"lanes": []}),
+        }
+    )
+    args = cli._parser().parse_args(["pr", "5"])
+    assert cli.run(args, client)["failing_tests"] == 0
+    args = cli._parser().parse_args(["health", "--model", "sam", "--sticky"])
+    assert args.model == "sam" and args.sticky
+
+
+def test_cli_errors_go_to_stderr(capsys, monkeypatch):
+    from transformersci.mcp import cli
+
+    assert cli.main(["--url", "https://d.test", "pr", "abc"]) == 1
+    assert "not a pull request number" in capsys.readouterr().err
+
+
+def test_missing_extra_names_the_extra(monkeypatch, capsys):
+    from transformersci import _scripts
+
+    def missing(name):
+        raise ModuleNotFoundError(
+            "No module named 'huggingface_hub'", name="huggingface_hub"
+        )
+
+    monkeypatch.setattr(_scripts.importlib, "import_module", missing)
+    monkeypatch.setattr(_scripts.sys, "argv", ["/bin/integration-failure-triage"])
+    with pytest.raises(SystemExit) as exit_info:
+        _scripts.integration_failure_triage()
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "integration-failure-triage needs the [agentic] extra" in err
+    assert "transformers-ci[agentic]" in err

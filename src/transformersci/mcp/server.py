@@ -13,10 +13,15 @@ from __future__ import annotations
 
 import argparse
 import functools
+import json
+import sys
+import time
 from collections.abc import Callable
 from typing import Annotated, Any, Literal, TypeVar
 
+import anyio
 from mcp.server.mcpserver import MCPServer
+from mcp.server.stdio import stdio_server
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -89,7 +94,10 @@ def _agent_errors(fn: F) -> F:
 
 def build_server(client: DashboardClient | None = None) -> MCPServer:
     client = client or DashboardClient()
-    mcp = MCPServer(name="transformers-ci", instructions=INSTRUCTIONS)
+    mcp = MCPServer(
+        name="transformers-ci",
+        instructions=INSTRUCTIONS + f"\nDashboard: {client.base_url}\n",
+    )
 
     def tool(fn: F) -> F:
         return mcp.tool(annotations=READ)(_agent_errors(fn))
@@ -152,9 +160,12 @@ def build_server(client: DashboardClient | None = None) -> MCPServer:
         """The actual failure of one test in one CI run: exception type, full
         message, traceback (tail kept if long), actual/expected pre-parsed when
         the message is an assertEqual / assert == / tensor-mismatch shape, the
-        environment (commit, python, runner, GPU) and the Expectations device key
-        {type, major_minor} e.g. cuda [8, 6] for A10G. Give run_id (GitHub
-        Actions run id) or trace_id."""
+        environment (commit, python, runner, GPU) and the device with its
+        Expectations key, e.g. expectations_key ["cuda", [8, 6]] /
+        expectations_key_python '("cuda", (8, 6))' for A10G. Give run_id
+        (GitHub Actions run id) or trace_id; with neither, the latest failing
+        run of the last 7 days is used (resolved_from says which). Errors with
+        a message if the test did not fail in that window."""
         return client.test_failure(test_nodeid, trace_id, run_id, max_chars)
 
     @tool
@@ -163,15 +174,20 @@ def build_server(client: DashboardClient | None = None) -> MCPServer:
         days: Annotated[
             int, Field(ge=1, le=14, description="Tempo keeps ~2 weeks")
         ] = 7,
-        scope: Literal["all", "main", "prs"] = "all",
+        scope: Annotated[
+            Literal["all", "main", "prs"],
+            Field(description="all runs, only main-branch runs, or only PR runs"),
+        ] = "all",
         limit: Annotated[int, Field(ge=1, le=1000)] = 50,
     ) -> dict[str, Any]:
         """Every recent CI execution of one test, newest first: outcome
         (failed / rerun / passed), time, run_id, trace_id, branch or PR, job,
-        hardware, device key and the failure message of each failing run.
-        distinct_messages tells steady drift (1) from varying output (>1);
-        last_passed_at / last_failed_at bound a regression. A skipped test looks
-        like a pass in traces: such rows carry may_be_skipped."""
+        hardware, device key and the failure message (+ parsed actual/expected)
+        of each failing run. output_periods groups failing runs by their actual
+        output with first/last seen and devices: one period = steady drift,
+        several = flaky or drifting output. last_passed_at / last_failed_at
+        bound a regression. A skipped test looks like a pass in traces: such
+        rows carry may_be_skipped. A cold search can take ~30s."""
         return client.test_history(test_nodeid, days, scope, None, limit)
 
     @tool
@@ -276,13 +292,74 @@ def build_server(client: DashboardClient | None = None) -> MCPServer:
     return mcp
 
 
+class _DrainingStdio:
+    """stdin/stdout for the SDK's stdio transport that answer before exiting.
+
+    The SDK ends the session as soon as stdin hits EOF, dropping replies to
+    requests still in flight: ``printf '<requests>' | transformers-ci-mcp``
+    printed nothing for a tools/call. Here EOF waits until every request read
+    has been answered, or ``grace`` seconds, before ending the stream.
+    """
+
+    def __init__(self, grace: float):
+        self.grace = grace
+        self.pending: set[object] = set()
+        self._out = sys.stdout
+
+    def __aiter__(self) -> _DrainingStdio:
+        return self
+
+    async def __anext__(self) -> str:
+        line = await anyio.to_thread.run_sync(
+            sys.stdin.buffer.readline, abandon_on_cancel=True
+        )
+        if line:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                message = None
+            if isinstance(message, dict) and "method" in message and "id" in message:
+                self.pending.add(message["id"])
+            return line.decode("utf-8", "replace")
+        deadline = time.monotonic() + self.grace
+        while self.pending and time.monotonic() < deadline:
+            await anyio.sleep(0.05)
+        raise StopAsyncIteration
+
+    async def write(self, data: str) -> None:
+        self._out.write(data)
+        try:
+            message = json.loads(data)
+        except ValueError:
+            return
+        if isinstance(message, dict) and ("result" in message or "error" in message):
+            self.pending.discard(message.get("id"))
+
+    async def flush(self) -> None:
+        self._out.flush()
+
+
+async def _serve_stdio(server: MCPServer, grace: float) -> None:
+    streams = _DrainingStdio(grace)
+    async with stdio_server(stdin=streams, stdout=streams) as (read, write):  # type: ignore[arg-type]
+        lowlevel = server._lowlevel_server
+        await lowlevel.run(read, write, lowlevel.create_initialization_options())
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--url", help="dashboard base URL (default: $TCI_DASHBOARD_URL or production)"
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="seconds per dashboard request (default: $TCI_DASHBOARD_TIMEOUT or 45)",
+    )
     args = parser.parse_args(argv)
-    build_server(DashboardClient(args.url)).run("stdio")
+    client = DashboardClient(args.url, timeout=args.timeout)
+    # A tool makes at most ~4 dashboard requests, each bounded by the timeout.
+    anyio.run(_serve_stdio, build_server(client), client.timeout * 4)
 
 
 if __name__ == "__main__":
