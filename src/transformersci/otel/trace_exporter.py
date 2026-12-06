@@ -92,6 +92,7 @@ from transformersci.otel import test_markers
 from transformersci.otel import new_issue
 from transformersci.otel import patch_view
 from transformersci.otel import merge_queue
+from transformersci.otel import test_history
 from transformersci.otel import pr_ci_view
 from transformersci.otel import claims
 from transformersci.otel import branch_runs
@@ -9946,6 +9947,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
             self._request_route = "/failure/markers"
             self._serve_test_markers(parse_qs(parsed.query))
             return
+        if parsed.path == "/failure/history":
+            self._request_route = "/failure/history"
+            self._serve_test_history(parse_qs(parsed.query))
+            return
         if parsed.path == "/failure/context":
             self._request_route = "/failure/context"
             self._serve_failure_context(parse_qs(parsed.query))
@@ -10387,6 +10392,29 @@ class MetricsHandler(BaseHTTPRequestHandler):
             for detail in details:
                 detail["job_log_url"] = context.get("job_url", "")
                 detail["run_url"] = context.get("run_url", "")
+        if (params.get("format") or [""])[0] == "json":
+            # For agents (the MCP server): the same details, no HTML to scrape,
+            # plus where it ran and the Expectations device key.
+            environment = issue_environment(trace, test_nodeid) if trace else {}
+            self._send(
+                200,
+                JSON_CONTENT_TYPE,
+                json.dumps(
+                    {
+                        "trace_id": trace_id,
+                        "test_nodeid": test_nodeid,
+                        "found": bool(trace),
+                        "details": details,
+                        "environment": environment,
+                        "device": test_history.device_key(
+                            environment.get("gpu_model", ""),
+                            environment.get("hardware", ""),
+                        ),
+                    }
+                ).encode("utf-8"),
+                cache_control="public, max-age=300",
+            )
+            return
         self._send(
             200,
             "text/html; charset=utf-8",
@@ -10664,6 +10692,65 @@ class MetricsHandler(BaseHTTPRequestHandler):
             self._reply_json(400, {"error": "Too many or invalid test ids"})
             return
         payload, state = _queue_history(pr, nodeids)
+        self._request_cache = state
+        self._send(200, JSON_CONTENT_TYPE, payload, cache_control="no-store")
+
+    def _serve_test_history(self, params: dict[str, list[str]]) -> None:
+        def param(name: str) -> str:
+            return (params.get(name) or [""])[0].strip()
+
+        nodeid, run_id, scope = param("test_nodeid"), param("run_id"), param("scope")
+        try:
+            days = int(param("days") or test_history.DEFAULT_DAYS)
+            if not merge_queue.valid_nodeid(nodeid):
+                raise ValueError("test_nodeid must be a pytest node id")
+            if scope and scope not in test_history.SCOPES:
+                raise ValueError(f"scope must be one of {test_history.SCOPES}")
+            if run_id:
+                test_history.run_id_pattern(run_id)
+        except ValueError as error:
+            self._reply_json(400, {"error": str(error)})
+            return
+        days = max(1, min(days, test_history.MAX_DAYS))
+        scope = scope or "all"
+        base_url = tempo_base_url()
+
+        def search(traceql: str, start: int, end: int) -> object:
+            query = urlencode(
+                {
+                    "q": traceql,
+                    "start": start,
+                    "end": end,
+                    "limit": test_history.SEARCH_LIMIT,
+                    "spss": test_history.SPANS_PER_TRACE,
+                }
+            )
+            return _http_get_json(f"{base_url}/api/search?{query}")
+
+        def build() -> tuple[bytes, bool]:
+            body = test_history.fetch(
+                nodeid,
+                search,
+                service_name=os.getenv(
+                    "PYTEST_TRACE_EXPORTER_SERVICE_NAME", DEFAULT_SERVICE_NAME
+                ),
+                repository="huggingface/transformers",
+                days=days,
+                run_id=run_id,
+                scope=scope,
+            )
+            return json.dumps(body).encode(), body["incomplete"]
+
+        key = hashlib.sha256(
+            "\n".join([nodeid, run_id, scope, str(days)]).encode()
+        ).hexdigest()
+        (payload, _incomplete), state, _age = _swr_fetch(
+            f"test-history:{key}",
+            build,
+            fresh_seconds=_QUEUE_HISTORY_CACHE_TTL_SECONDS,
+            stale_seconds=_QUEUE_HISTORY_STALE_SECONDS,
+            keep=lambda value: not value[1],
+        )
         self._request_cache = state
         self._send(200, JSON_CONTENT_TYPE, payload, cache_control="no-store")
 
@@ -11198,6 +11285,43 @@ class MetricsHandler(BaseHTTPRequestHandler):
         )
         # GitHub's own run status (ci-github-status) beats the exporter's
         # trace-derived view, which lags a run that just started a new job.
+        if (params.get("format") or [""])[0] == "json":
+            # For agents: the run's failing tests (or all, with status=all).
+            wanted = [
+                r
+                for r in rows
+                if (not job or str(r.get("test_job", "")) == job)
+                and (status == "all" or str(r.get("status_code", "")) == "ERROR")
+            ]
+            fields = (
+                "test_nodeid",
+                "trace_id",
+                "test_job",
+                "hardware",
+                "status_code",
+                "duration_seconds",
+                "exception_type",
+                "exception_message",
+                "pr",
+            )
+            self._send(
+                200,
+                JSON_CONTENT_TYPE,
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "total_rows": len(rows),
+                        "matched_rows": len(wanted),
+                        "live": run_is_active(run_id),
+                        "rows": [
+                            {k: r[k] for k in fields if r.get(k) not in (None, "")}
+                            for r in wanted[: max(1, min(limit, 5000))]
+                        ],
+                    }
+                ).encode("utf-8"),
+                cache_control=_public_cache_control_header(),
+            )
+            return
         github_running = live_counts is not None and live_counts.run_status in (1, 2)
         github_done = live_counts is not None and live_counts.run_status == 3
         # Keep polling while the live stream is ahead and still moving, even

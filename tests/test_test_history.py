@@ -1,0 +1,98 @@
+import pytest
+
+from transformersci.otel import test_history as th
+
+NODE = "tests/models/mistral3/test_modeling_mistral3.py::Mistral3IntegrationTest::test_generate"
+
+
+def attr(key, value):
+    return {"key": key, "value": {"stringValue": value}}
+
+
+def span(status, start, duration, message="", gpu="NVIDIA A10G", run="47598193027:1"):
+    attributes = [
+        attr("status", status),
+        attr("pytest.nodeid", NODE),
+        attr("cicd.pipeline.run.id", run),
+        attr("vcs.ref.head.name", "main"),
+        attr("transformers.test.job", "run_models_gpu"),
+        attr("transformers.test.hardware", "single-gpu"),
+        attr("transformers.test.runner.gpu_model", gpu),
+    ]
+    if message:
+        attributes += [
+            attr("exception.type", "AssertionError"),
+            attr("exception.message", message),
+        ]
+    return {
+        "spanID": f"{start}",
+        "startTimeUnixNano": str(int(start * 1e9)),
+        "durationNanos": str(int(duration * 1e9)),
+        "attributes": attributes,
+    }
+
+
+def payload(*spans):
+    return {
+        "traces": [
+            {"traceID": f"abc{index}", "spanSets": [{"spans": [s]}]}
+            for index, s in enumerate(spans)
+        ]
+    }
+
+
+def test_device_key_matches_expectations_shape():
+    assert th.device_key("NVIDIA A10G") == {
+        "type": "cuda",
+        "major_minor": [8, 6],
+        "gpu": "NVIDIA A10G",
+    }
+    assert th.device_key("gfx942 (MI300 series)")["major_minor"] == [9, 4]
+    assert th.device_key("gfx950 (MI355 series)")["major_minor"] == [9, 5]
+    assert th.device_key("", "cpu") is None
+    assert th.device_key("Mystery GPU")["type"] == "unknown"
+
+
+def test_query_scopes_and_run_filter():
+    q = th.query(NODE, service_name="svc", repository="o/r", run_id="123", scope="main")
+    assert f'span.pytest.nodeid = "{NODE}"' in q
+    assert 'resource.cicd.pipeline.run.id =~ "123(:[0-9]+)?"' in q
+    assert 'resource.vcs.ref.head.name = "main"' in q
+    assert "resource.transformers.test.runner.gpu_model" in q
+    with pytest.raises(ValueError):
+        th.run_id_pattern('1" || true')
+
+
+def test_fetch_orders_runs_and_counts_distinct_messages():
+    day = 86400
+    now = 10 * day
+    by_window = {
+        now - day: payload(span("error", now - 100, 30, "'a' != 'b'")),
+        now - 2 * day: payload(
+            span("error", now - day - 100, 30, "'c' != 'b'"),
+            span("ok", now - day - 50, 0.001),
+        ),
+    }
+
+    def search(traceql, start, end):
+        return by_window.get(start, {"traces": []})
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=3, now=now)
+    assert [r["outcome"] for r in body["runs"]] == ["failed", "passed", "failed"]
+    assert body["counts"] == {"failed": 2, "passed": 1}
+    assert body["distinct_messages"] == 2
+    assert body["runs"][1]["may_be_skipped"] is True
+    # A possible skip is not evidence the test last passed.
+    assert body["last_passed_at"] is None
+    assert body["last_failed_at"] == now - 100
+    assert body["runs"][0]["device"]["major_minor"] == [8, 6]
+    assert body["runs"][0]["trace_id"] == "abc0".rjust(32, "0")
+    assert body["incomplete"] is False
+
+
+def test_fetch_marks_failed_search_incomplete():
+    def search(traceql, start, end):
+        raise OSError("tempo down")
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=2, now=1e6)
+    assert body["incomplete"] is True and body["runs"] == []

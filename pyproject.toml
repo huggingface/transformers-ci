@@ -22,6 +22,10 @@ contracts = [
 agentic = [
   "huggingface_hub>=0.25",
 ]
+# The MCP server for agents (transformers-ci-mcp). mcp 2.x: FastMCP is MCPServer.
+mcp = [
+  "mcp>=2.3,<3",
+]
 docs-check = [
   # PINNED to one Serge commit. docs_check uses Serge to talk to GitHub and
   # the model, and to read files. Before moving to a newer commit,
@@ -97,6 +101,7 @@ serge-verify-verdict = "transformersci.agentic.serge_verify_verdict:main"
 relore-ensure-current = "transformersci.agentic.relore_version:main"
 assign-reviewers = "transformersci.reviewers.assign:main"
 docs-check = "transformersci.agentic.docs_check:main"
+transformers-ci-mcp = "transformersci.mcp.server:main"
 
 [project.entry-points.pytest11]
 transformersci_otel = "transformersci.otel.resource_plugin"
