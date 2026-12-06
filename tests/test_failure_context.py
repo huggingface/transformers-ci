@@ -369,3 +369,32 @@ def test_summary_github_links_carry_the_github_mark():
 
     assert "__GITHUB_MARK__" not in ri.SUMMARY_HTML
     assert ri.GITHUB_MARK_PATH in ri.SUMMARY_HTML and "↗" not in ri.SUMMARY_HTML
+
+
+def test_failure_json_format_returns_details_not_html(server, monkeypatch):
+    monkeypatch.setattr(te, "fetch_failure_trace", lambda trace_id: make_trace())
+    monkeypatch.setattr(
+        te,
+        "extract_failure_details",
+        lambda trace, nodeid: [
+            {
+                "test_nodeid": nodeid,
+                "exception_type": "AssertionError",
+                "exception_message": "boom",
+                "exception_stacktrace": "Traceback",
+            }
+        ],
+    )
+    monkeypatch.setattr(te, "annotate_github_links", lambda trace, details: None)
+    query = urlencode({"trace_id": TRACE, "test_nodeid": NODE, "format": "json"})
+    with urlopen(server + "/failure?" + query) as response:
+        assert response.headers["Content-Type"].startswith("application/json")
+        body = json.load(response)
+    assert body["found"] is True
+    assert body["trace_id"] == TRACE
+    [detail] = body["details"]
+    assert detail["exception_stacktrace"] == "Traceback"
+    assert detail["run_url"].endswith("/actions/runs/36807556167/attempts/1")
+    # Without format=json the page is unchanged.
+    with urlopen(server + "/failure?" + query.replace("format=json", "")) as response:
+        assert response.headers["Content-Type"].startswith("text/html")
