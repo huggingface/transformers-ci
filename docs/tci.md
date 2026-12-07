@@ -52,7 +52,7 @@ broken on main) and a one-line reason.
 
 ```bash
 N=tests/models/mistral3/test_modeling_mistral3.py::Mistral3IntegrationTest::test_mistral3_integration_generate
-tci failure "$N" | jq '{key: .device.expectations_key_python, actual: .details[0].parsed.actual}'
+tci failure "$N" --fields details.parsed,device.expectations_key_python
 tci history "$N" | jq '.output_periods[] | {runs, devices, actual}'
 ```
 
@@ -100,7 +100,10 @@ tci history NODEID        # drift or flake
 tci pr-queue N NODEID...  # confirm a remaining failure is not the PR's
 ```
 
-`tci` is read-only and needs no token, so any agent can have it.
+`tci` is read-only and needs no token, so any agent can have it. Its output
+is lean by default for agents: one-line JSON when piped, and only the
+traceback's tail. Add `--fields` to cut it further, and `--traceback` only when
+the tail is not enough.
 
 ## The two commands you will use most
 
@@ -122,7 +125,7 @@ says which run it used, in `resolved_from`.
 
 | Command | What it answers |
 |---------|-----------------|
-| `tci failure NODEID [--run ID \| --trace ID] [--max-chars N]` | One test's failure in one run: exception, full message, traceback, actual/expected, environment, device |
+| `tci failure NODEID [--run ID \| --trace ID] [--max-chars N \| --traceback]` | One test's failure in one run: exception, full message, the traceback's last 2000 characters (`--traceback` for all of it), actual/expected, environment, device |
 | `tci history NODEID [--days 1-90] [--scope all\|main\|prs] [--limit N]` | Every recent run of the test, newest first, plus the failing outputs grouped over time |
 | `tci run RUN_ID [--job JOB] [--all] [--limit N]` | The failing tests of one CI run (`--all` includes passing ones) |
 | `tci pr PR` | A PR's CPU PR-CI and Nvidia run-slow lanes: jobs and failing tests |
@@ -218,9 +221,13 @@ Abridged, for the mistral3 test above:
 |--------|-------------|---------|
 | `--url URL` | `TCI_DASHBOARD_URL` | `https://transformers-ci.huggingface.cool` |
 | `--timeout SECONDS` | `TCI_DASHBOARD_TIMEOUT` | 45 |
-| `--compact` | | indented JSON |
+| `--compact` / `--pretty` | | one-line JSON when piped, indented on a terminal |
+| `--fields a,b.c` | | everything |
 
-These go before or after the command (`tci pr 51736 --compact` works). Point
+These go before or after the command (`tci pr 51736 --compact` works).
+`--fields` keeps only the keys you name; a dot reaches inside, through lists
+too, so `details.parsed` is every detail's `parsed`. Agents should use it: the
+fix-an-expectation answer drops from ~6 KB to under 1 KB. Point
 `--url` at a local exporter (`http://127.0.0.1:8000`) to try a branch.
 
 ## Exit codes and errors

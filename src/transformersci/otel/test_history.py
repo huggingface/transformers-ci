@@ -33,7 +33,7 @@ SEARCH_LIMIT = 500  # traces per one-day search; one test is in few traces a day
 # gone, retries one by one) overloaded Tempo for half an hour on 2026-12-07.
 # So: one build at a time, it gives up after a few failures, retries only an
 # isolated failure, and stops starting searches once its time is spent.
-SEARCH_WORKERS = 4
+SEARCH_WORKERS = 2
 MAX_FAILED_WINDOWS = 3
 MAX_RETRIES = 2
 BUILD_SECONDS = 150.0

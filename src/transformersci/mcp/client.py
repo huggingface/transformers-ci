@@ -26,6 +26,9 @@ DEFAULT_REPOSITORY = "huggingface/transformers"
 USER_AGENT = "transformers-ci-mcp"
 # A cold /failure/history search takes ~15-30s and is cached server-side once it
 # finishes, even when this client has given up: fail fast and say "retry".
+# The assertion sits in the message and in ``parsed``; the traceback's tail
+# shows the test line. Callers ask for more when that is not enough.
+TRACEBACK_TAIL_CHARS = 2000
 TIMEOUT_SECONDS = float(os.getenv("TCI_DASHBOARD_TIMEOUT") or 45)
 # merge_queue.MAX_NODEIDS on the server.
 MAX_QUEUE_NODEIDS = 60
@@ -411,7 +414,7 @@ class DashboardClient:
         test_nodeid: str,
         trace_id: str | None = None,
         run_id: str | None = None,
-        max_chars: int = 30000,
+        max_chars: int = TRACEBACK_TAIL_CHARS,
     ) -> dict[str, Any]:
         resolved = "trace_id"
         if not trace_id:
@@ -433,8 +436,12 @@ class DashboardClient:
                     # The assertion is at the end of a traceback: keep the tail.
                     detail["exception_stacktrace"] = trace[-max_chars:]
                     detail["stacktrace_note"] = (
-                        f"kept the last {max_chars} of {len(trace)} characters"
+                        f"kept the last {max_chars} of {len(trace)} characters; "
+                        "ask for more (max_chars / --traceback) if the tail is not enough"
                     )
+                # Said once at the top already.
+                if detail.get("test_nodeid") == result["test_nodeid"]:
+                    del detail["test_nodeid"]
             result["details"] = details
             for key in ("environment", "device"):
                 if key in data:
@@ -455,6 +462,13 @@ class DashboardClient:
             )
         except DashboardError as error:
             result["markers_error"] = str(error)
+        context = result.get("context")
+        if isinstance(context, dict):
+            # Links the context block already carries.
+            for detail in result.get("details") or []:
+                for key, same in (("run_url", "run_url"), ("job_log_url", "job_url")):
+                    if detail.get(key) and detail.get(key) == context.get(same):
+                        del detail[key]
         result["dashboard_url"] = self.url("/test", params)
         return result
 
