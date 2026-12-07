@@ -18,6 +18,7 @@ test skipped by PR CI is the common case), so an ``ok`` row is reported as
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,16 @@ from transformersci.otel import merge_queue
 MAX_DAYS = 90
 DEFAULT_DAYS = 7
 SEARCH_LIMIT = 500  # traces per one-day search; one test is in few traces a day
+# Tempo protection. A history build is up to 90 searches; with Tempo slow, each
+# one can take the full HTTP timeout, and a build that keeps going (the caller
+# gone, retries one by one) overloaded Tempo for half an hour on 2026-12-07.
+# So: one build at a time, it gives up after a few failures, retries only an
+# isolated failure, and stops starting searches once its time is spent.
+SEARCH_WORKERS = 4
+MAX_FAILED_WINDOWS = 3
+MAX_RETRIES = 2
+BUILD_SECONDS = 150.0
+_build_lock = threading.Lock()
 SPANS_PER_TRACE = 20  # a test runs once per trace, more only with reruns
 MESSAGE_CHARS = 4000
 # An ok span shorter than this may be a skip rather than a pass.
@@ -178,6 +189,51 @@ def _flag_skips(runs: list[dict]) -> None:
             row["may_be_skipped"] = True
 
 
+def _search_windows(
+    nodeid: str,
+    traceql: str,
+    windows: list[tuple[int, int]],
+    search: Callable[[str, int, int], object],
+    clock: Callable[[], float],
+) -> tuple[list[list[dict] | None], int, bool]:
+    """Each window's rows (None = not searched or failed), full windows, gave up."""
+    deadline = clock() + BUILD_SECONDS
+    lock = threading.Lock()
+    state = {"failed": 0, "full": 0}
+
+    def stopped() -> bool:
+        return state["failed"] >= MAX_FAILED_WINDOWS or clock() >= deadline
+
+    def one(window: tuple[int, int]) -> list[dict] | None:
+        if stopped():
+            return None
+        try:
+            payload = search(traceql, *window)
+        except Exception:
+            with lock:
+                state["failed"] += 1
+            return None
+        traces = payload.get("traces") if isinstance(payload, dict) else None
+        if isinstance(traces, list) and len(traces) >= SEARCH_LIMIT:
+            with lock:
+                state["full"] += 1
+        return parse_search(payload, nodeid)
+
+    with ThreadPoolExecutor(max_workers=SEARCH_WORKERS) as pool:
+        results = list(pool.map(one, windows))
+    gave_up = stopped()
+    # An isolated cold search can outlive the timeout and usually works on a
+    # second try. Many failures mean Tempo is struggling: do not add to it.
+    missing = [i for i, rows in enumerate(results) if rows is None]
+    if not gave_up and len(missing) <= MAX_RETRIES:
+        for index in missing:
+            if clock() >= deadline:
+                gave_up = True
+                break
+            results[index] = one(windows[index])
+    return results, state["full"], gave_up
+
+
 def fetch(
     nodeid: str,
     search: Callable[[str, int, int], object],
@@ -188,6 +244,7 @@ def fetch(
     run_id: str = "",
     scope: str = "all",
     now: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict:
     """Search ``days`` one-day windows (newest first) and summarize."""
     days = max(1, min(int(days), MAX_DAYS))
@@ -200,27 +257,10 @@ def fetch(
     )
     end = int(now if now is not None else time.time())
     windows = [(end - (d + 1) * 86400, end - d * 86400) for d in range(days)]
-    full_windows = 0
-
-    def one(window: tuple[int, int]) -> list[dict] | None:
-        """The window's rows, or None when the search failed."""
-        nonlocal full_windows
-        try:
-            payload = search(traceql, *window)
-        except Exception:
-            return None
-        traces = payload.get("traces") if isinstance(payload, dict) else None
-        if isinstance(traces, list) and len(traces) >= SEARCH_LIMIT:
-            full_windows += 1
-        return parse_search(payload, nodeid)
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(one, windows))
-    # A cold search occasionally outlives the timeout; the retry usually finds
-    # Tempo warm. One at a time, so a struggling Tempo is not hit 4-wide again.
-    for index, rows in enumerate(results):
-        if rows is None:
-            results[index] = one(windows[index])
+    with _build_lock:
+        results, full_windows, gave_up = _search_windows(
+            nodeid, traceql, windows, search, clock
+        )
     failed_windows = sum(1 for rows in results if rows is None)
     incomplete = bool(failed_windows or full_windows)
     found = [row for rows in results if rows for row in rows]
@@ -241,9 +281,11 @@ def fetch(
         "scope": scope,
         "run_id": run_id,
         "incomplete": incomplete,
-        # Why incomplete: day windows whose search failed twice, or hit the limit.
+        # Why incomplete: day windows not searched or failed, or that hit the limit.
         "failed_windows": failed_windows,
         "full_windows": full_windows,
+        # True when the build stopped early to spare Tempo; retry later.
+        "gave_up": gave_up,
         "generated_at": end,
         "counts": counts,
         # How many of the passes are probably skips (see may_be_skipped).

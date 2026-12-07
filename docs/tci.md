@@ -236,6 +236,9 @@ Nothing goes to stdout then, so `| jq` gets no partial JSON.
 - **A first history search is slow.** It takes 15–30 s for a week, and a
   minute or more past two weeks. The dashboard caches the result, so if `tci`
   times out and says to retry, the next try is fast.
+- **History spares Tempo.** The dashboard runs one history search at a time
+  and stops one early (`gave_up`, `incomplete`) when Tempo fails a few
+  searches or the search runs past ~2.5 minutes. Retry later rather than in a loop.
 - **Incomplete results say so.** When part of a history search failed,
   `incomplete` is true and a `warning` says the counts can't be trusted.
   `tci failure` then refuses to pick a run rather than claim the test didn't
