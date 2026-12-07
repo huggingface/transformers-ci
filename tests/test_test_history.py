@@ -90,9 +90,70 @@ def test_fetch_orders_runs_and_counts_distinct_messages():
     assert body["incomplete"] is False
 
 
+def test_fetch_flags_skips_relative_to_real_runs():
+    # PR CI's CPU job skips an @slow GPU test in ~0.1 s; the GPU runs take 90 s.
+    day = 86400
+    now = 10 * day
+    window = payload(
+        span("error", now - 400, 90, "'a' != 'b'"),
+        span("ok", now - 300, 0.105),
+        span("ok", now - 200, 0.002),
+        span("error", now - 100, 120, "'a' != 'b'"),
+    )
+
+    def search(traceql, start, end):
+        return window if start == now - day else {"traces": []}
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=1, now=now)
+    assert body["counts"] == {"failed": 2, "passed": 2}
+    assert body["may_be_skipped"] == 2
+    assert body["last_passed_at"] is None
+
+
+def test_fetch_keeps_fast_test_passes():
+    # A test that always runs in 0.2 s has no slow runs to compare against.
+    day = 86400
+    now = 10 * day
+    window = payload(span("ok", now - 200, 0.2), span("error", now - 100, 0.3, "x"))
+
+    def search(traceql, start, end):
+        return window if start == now - day else {"traces": []}
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=1, now=now)
+    assert body["may_be_skipped"] == 0
+    assert body["last_passed_at"] == now - 200
+
+
 def test_fetch_marks_failed_search_incomplete():
     def search(traceql, start, end):
         raise OSError("tempo down")
 
     body = th.fetch(NODE, search, service_name="s", repository="r", days=2, now=1e6)
     assert body["incomplete"] is True and body["runs"] == []
+
+
+def test_failed_window_is_retried_once():
+    day = 86400
+    now = 10 * day
+    calls = []
+
+    def search(traceql, start, end):
+        calls.append(start)
+        if start == now - day and calls.count(start) == 1:
+            raise TimeoutError("cold")
+        return payload(span("error", start + 10, 30, "'a' != 'b'"))
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=2, now=now)
+    assert body["incomplete"] is False and body["failed_windows"] == 0
+    assert len(body["runs"]) == 2
+    assert calls.count(now - day) == 2  # retried, and only that window
+    assert calls.count(now - 2 * day) == 1
+
+
+def test_window_failing_twice_is_reported():
+    def search(traceql, start, end):
+        raise TimeoutError("down")
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=3, now=1e6)
+    assert body["incomplete"] is True
+    assert (body["failed_windows"], body["full_windows"]) == (3, 0)

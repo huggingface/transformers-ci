@@ -335,10 +335,10 @@ traceExporter:
   # retentionDays MUST match the Prometheus retention (90d) above: a PR open for
   # months must still surface its early runs' test lists. The run/job/PR *stats*
   # live in Prometheus (90d); this store holds the per-run *test list* and is the
-  # only thing that keeps that drill-down alive once Tempo's 14d traces age out.
+  # only thing that keeps that drill-down alive if Tempo's traces age out first.
   # Slim rows are tiny vs full traces, so 90d here is cheap (unlike Tempo at 90d).
   # NOTE: tracebacks / the trace view (served from Tempo via /failure) remain
-  # bounded by Tempo's block_retention (14d) — only the test list reaches 90d.
+  # bounded by Tempo's block_retention (2160h = 90d, tempo.yaml).
   runStore:
     enabled: true
     size: 30Gi
