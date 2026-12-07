@@ -61,9 +61,11 @@ The key is the pytest node id, exactly as pytest prints it.
 
 ## Limits, stated rather than hidden
 
-- History comes from Tempo, which keeps about two weeks (`days` <= 14).
+- History comes from Tempo, which keeps 90 days (`days` <= 90). A first search
+  past ~14 days takes a minute or more and may need a retry; it is cached after.
 - A skipped test is exported exactly like a pass, so a passing row that ran
-  suspiciously fast carries `may_be_skipped`, and it never counts as
+  under a tenth of the test's typical real run time carries `may_be_skipped`
+  (counted in the top-level `may_be_skipped`), and it never counts as
   `last_passed_at`.
 - `distinct_messages` compares messages literally: output that embeds pids,
   addresses or timings counts as different every run.

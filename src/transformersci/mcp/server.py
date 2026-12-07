@@ -172,7 +172,12 @@ def build_server(client: DashboardClient | None = None) -> MCPServer:
     def test_history(
         test_nodeid: NODEID,
         days: Annotated[
-            int, Field(ge=1, le=14, description="Tempo keeps ~2 weeks")
+            int,
+            Field(
+                ge=1,
+                le=90,
+                description="Tempo keeps 90 days; a first search past ~14 days may need a retry",
+            ),
         ] = 7,
         scope: Annotated[
             Literal["all", "main", "prs"],

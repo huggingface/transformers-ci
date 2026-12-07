@@ -474,7 +474,8 @@ class DashboardClient:
             return failed[0]["trace_id"], "latest failing run in the last 7 days"
         # Most questions are about a recent run: a short search is much cheaper.
         incomplete = False
-        for days in (3, 14):
+        # Most questions are about a recent run; a 90-day search is the slow last resort.
+        for days in (3, 14, 90):
             history = self.test_history(test_nodeid, days=days, run_id=run_id)
             incomplete = incomplete or bool(history.get("incomplete"))
             runs = history.get("runs")
@@ -484,8 +485,8 @@ class DashboardClient:
         if incomplete:
             raise DashboardError(INCOMPLETE)
         raise DashboardError(
-            f"no trace of {test_nodeid} in run {run_id} in the last 14 days "
-            "(Tempo keeps about two weeks)"
+            f"no trace of {test_nodeid} in run {run_id} in the last 90 days "
+            "(Tempo's retention)"
         )
 
     def test_history(

@@ -6,8 +6,9 @@ and the trace id to open the full traceback with. Given a run id it finds that
 run's trace for the test, which is how an agent holding only ``nodeid +
 run_id`` gets to the failure.
 
-Tempo answers one search per <= 26h window and keeps about two weeks, so the
-window is searched one day per request and capped at ``MAX_DAYS``.
+Tempo answers one search per <= 26h window and keeps 90 days (block_retention
+2160h), so the window is searched one day per request and capped at ``MAX_DAYS``.
+A cold 90-day search is ~90 one-day searches: a minute or two, then cached.
 
 A skipped test is exported as an ``ok`` span, exactly like a pass (a ``@slow``
 test skipped by PR CI is the common case), so an ``ok`` row is reported as
@@ -23,13 +24,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 from transformersci.otel import merge_queue
 
-MAX_DAYS = 14
+MAX_DAYS = 90
 DEFAULT_DAYS = 7
 SEARCH_LIMIT = 500  # traces per one-day search; one test is in few traces a day
 SPANS_PER_TRACE = 20  # a test runs once per trace, more only with reruns
 MESSAGE_CHARS = 4000
 # An ok span shorter than this may be a skip rather than a pass.
 SKIP_SUSPECT_SECONDS = 0.05
+# Runs at least this long certainly executed; they set the test's skip cutoff.
+REAL_RUN_SECONDS = 1.0
 SCOPES = ("all", "main", "prs")
 
 _SELECT = (
@@ -155,6 +158,26 @@ def parse_search(payload: object, nodeid: str) -> list[dict]:
     return rows
 
 
+def _flag_skips(runs: list[dict]) -> None:
+    """Mark passes too fast to have run, relative to the test's real runs.
+
+    A fixed cutoff misses most skips of a slow test: an ``@slow`` GPU test that
+    PR CI's CPU job skips takes 0.001-0.1 s there and 90-150 s when it runs.
+    So when the test has runs that took real time, a pass under a tenth of
+    their median is a skip; otherwise only the absolute cutoff applies.
+    """
+    real = sorted(
+        r["duration_seconds"] for r in runs if r["duration_seconds"] >= REAL_RUN_SECONDS
+    )
+    cutoff = SKIP_SUSPECT_SECONDS
+    if real:
+        cutoff = max(cutoff, real[len(real) // 2] / 10)
+    for row in runs:
+        row.pop("may_be_skipped", None)
+        if row["outcome"] == "passed" and row["duration_seconds"] < cutoff:
+            row["may_be_skipped"] = True
+
+
 def fetch(
     nodeid: str,
     search: Callable[[str, int, int], object],
@@ -203,6 +226,7 @@ def fetch(
     found = [row for rows in results if rows for row in rows]
     unique = {(r["trace_id"], r["started_at"]): r for r in found}
     runs = sorted(unique.values(), key=lambda r: r["started_at"], reverse=True)
+    _flag_skips(runs)
     counts: dict[str, int] = {}
     for row in runs:
         counts[row["outcome"]] = counts.get(row["outcome"], 0) + 1
@@ -222,6 +246,8 @@ def fetch(
         "full_windows": full_windows,
         "generated_at": end,
         "counts": counts,
+        # How many of the passes are probably skips (see may_be_skipped).
+        "may_be_skipped": sum(1 for r in runs if r.get("may_be_skipped")),
         # How many distinct failure messages: 1 = steady, >1 = output drifting.
         "distinct_messages": len(messages),
         "last_failed_at": next(

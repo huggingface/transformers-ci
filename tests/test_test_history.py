@@ -90,6 +90,40 @@ def test_fetch_orders_runs_and_counts_distinct_messages():
     assert body["incomplete"] is False
 
 
+def test_fetch_flags_skips_relative_to_real_runs():
+    # PR CI's CPU job skips an @slow GPU test in ~0.1 s; the GPU runs take 90 s.
+    day = 86400
+    now = 10 * day
+    window = payload(
+        span("error", now - 400, 90, "'a' != 'b'"),
+        span("ok", now - 300, 0.105),
+        span("ok", now - 200, 0.002),
+        span("error", now - 100, 120, "'a' != 'b'"),
+    )
+
+    def search(traceql, start, end):
+        return window if start == now - day else {"traces": []}
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=1, now=now)
+    assert body["counts"] == {"failed": 2, "passed": 2}
+    assert body["may_be_skipped"] == 2
+    assert body["last_passed_at"] is None
+
+
+def test_fetch_keeps_fast_test_passes():
+    # A test that always runs in 0.2 s has no slow runs to compare against.
+    day = 86400
+    now = 10 * day
+    window = payload(span("ok", now - 200, 0.2), span("error", now - 100, 0.3, "x"))
+
+    def search(traceql, start, end):
+        return window if start == now - day else {"traces": []}
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=1, now=now)
+    assert body["may_be_skipped"] == 0
+    assert body["last_passed_at"] == now - 200
+
+
 def test_fetch_marks_failed_search_incomplete():
     def search(traceql, start, end):
         raise OSError("tempo down")

@@ -32,6 +32,76 @@ Check it works:
 tci pr-labels 51736
 ```
 
+## Use cases
+
+### Is my PR's red CI my fault?
+
+A red PR can mean the PR broke something, or that main was already broken.
+`pr-queue` checks whether the same tests also fail for other PRs in the
+merge queue.
+
+```bash
+tci pr 51736 | jq -r '.lanes[].failures[].nodeid' > failing.txt
+tci pr-queue 51736 $(cat failing.txt) | jq '.tests[] | {verdict, reason}'
+```
+
+Each test gets a verdict (likely this PR, flaky, failing for other PRs, or
+broken on main) and a one-line reason.
+
+### Fix an integration test's expected output in two commands
+
+```bash
+N=tests/models/mistral3/test_modeling_mistral3.py::Mistral3IntegrationTest::test_mistral3_integration_generate
+tci failure "$N" | jq '{key: .device.expectations_key_python, actual: .details[0].parsed.actual}'
+tci history "$N" | jq '.output_periods[] | {runs, devices, actual}'
+```
+
+The first command gives the output the model actually produced and the
+`Expectations` key of the GPU it ran on, e.g. `("cuda", (8, 6))` for an A10G.
+The second shows whether every run produced that same output. If so, the
+expectation is out of date, and the fix is that output under that key. Doing
+this by hand through Grafana and Tempo took an agent 136 seconds and 16 tool
+calls.
+
+### Flaky or broken?
+
+```bash
+tci history "$N" --days 30 | jq '{counts, may_be_skipped, last_passed_at, last_failed_at, periods: [.output_periods[] | {runs, devices, actual}]}'
+```
+
+One output period across many runs means the test is deterministically wrong.
+Several alternating periods mean flaky or drifting output. `last_passed_at` and
+`last_failed_at` bound when it started, which narrows the commits to bisect.
+For an `@slow` GPU test, most "passes" are PR CI's CPU job skipping it:
+`may_be_skipped` says how many, and `last_passed_at` ignores them.
+
+### What is broken in my model on main, and is anyone on it?
+
+```bash
+tci health --model llama --sticky --unclaimed | jq '.rows[] | {nodeid, bad_days, signal, fix: .fix.url}'
+```
+
+This lists the model's failing tests on main, worst first, with the error
+signal, how many days each has been red and any PR that probably fixes it.
+`--unclaimed` drops the tests someone has already claimed, so the list is what
+is free to pick up. Drop it to see who is on what (`.claim.login`).
+
+### Give a coding agent CI eyes
+
+An agent with a shell runs `tci` directly; one without uses the
+[MCP server](mcp-server.md). Either way, "fix the failing CI on PR N" becomes a
+loop it can run by itself:
+
+```bash
+tci pr N                  # what failed
+tci failure NODEID        # the actual failure, on which device
+tci history NODEID        # drift or flake
+# … edit the code or the expectation …
+tci pr-queue N NODEID...  # confirm a remaining failure is not the PR's
+```
+
+`tci` is read-only and needs no token, so any agent can have it.
+
 ## The two commands you will use most
 
 Every test is named by its pytest node id, exactly as pytest prints it.
@@ -53,7 +123,7 @@ says which run it used, in `resolved_from`.
 | Command | What it answers |
 |---------|-----------------|
 | `tci failure NODEID [--run ID \| --trace ID] [--max-chars N]` | One test's failure in one run: exception, full message, traceback, actual/expected, environment, device |
-| `tci history NODEID [--days 1-14] [--scope all\|main\|prs] [--limit N]` | Every recent run of the test, newest first, plus the failing outputs grouped over time |
+| `tci history NODEID [--days 1-90] [--scope all\|main\|prs] [--limit N]` | Every recent run of the test, newest first, plus the failing outputs grouped over time |
 | `tci run RUN_ID [--job JOB] [--all] [--limit N]` | The failing tests of one CI run (`--all` includes passing ones) |
 | `tci pr PR` | A PR's CPU PR-CI and Nvidia run-slow lanes: jobs and failing tests |
 | `tci pr-queue PR NODEID...` | Whether those tests also fail for other PRs in the merge queue, i.e. whether the PR caused them |
@@ -119,8 +189,9 @@ Abridged, for the mistral3 test above:
 ```json
 {
   "counts": {"failed": 56, "passed": 534},
+  "may_be_skipped": 534,
   "last_failed_at": 1796532136.1,
-  "last_passed_at": 1796508273.4,
+  "last_passed_at": null,
   "incomplete": false,
   "output_periods": [
     {"actual": "The image features two tabby cats…", "expected": "…couch or cushion.",
@@ -141,29 +212,6 @@ Abridged, for the mistral3 test above:
 - `last_passed_at` and `last_failed_at` bound when a regression started.
 - `outcome` is `failed`, `rerun` (failed, then passed on a rerun) or `passed`.
 
-## Recipes
-
-Triage a failing integration test:
-
-```bash
-N=tests/models/x/test_modeling_x.py::XIntegrationTest::test_generate
-tci failure "$N" | jq '{key: .device.expectations_key_python, actual: .details[0].parsed.actual}'
-tci history "$N" | jq '.output_periods[] | {runs, devices, actual}'
-```
-
-Is this PR's failure its own fault?
-
-```bash
-tci pr 51736 | jq -r '.lanes[].failures[].nodeid' > failing.txt
-tci pr-queue 51736 $(cat failing.txt) | jq '.tests[] | {verdict, reason}'
-```
-
-What is broken on main for a model, and is anyone on it?
-
-```bash
-tci health --model llama --sticky | jq '.rows[] | {nodeid, bad_days, signal, claim: .claim.login, fix: .fix.url}'
-```
-
 ## Configuration
 
 | Option | Environment | Default |
@@ -183,18 +231,20 @@ Nothing goes to stdout then, so `| jq` gets no partial JSON.
 
 ## Limits
 
-- **Two weeks of history.** Test history comes from Tempo, which keeps about
-  two weeks, so `--days` goes up to 14.
-- **A first history search is slow.** It takes 15–30 s; the dashboard caches
-  it for the next request. If it takes longer than the timeout, `tci` says to
-  retry.
+- **90 days of history.** Test history comes from Tempo, which keeps 90 days,
+  so `--days` goes up to 90 (default 7).
+- **A first history search is slow.** It takes 15–30 s for a week, and a
+  minute or more past two weeks. The dashboard caches the result, so if `tci`
+  times out and says to retry, the next try is fast.
 - **Incomplete results say so.** When part of a history search failed,
   `incomplete` is true and a `warning` says the counts can't be trusted.
   `tci failure` then refuses to pick a run rather than claim the test didn't
   fail.
 - **A skip looks like a pass.** Traces record a skipped test exactly like a
-  passing one. A pass too fast to have run is marked `may_be_skipped`, and it
-  never counts as `last_passed_at`.
+  passing one. A pass under a tenth of the test's typical real run time (or
+  under 0.05 s, for a test with no slow runs) is marked `may_be_skipped`. It
+  stays in `counts.passed`, is counted in `may_be_skipped`, and never counts as
+  `last_passed_at`.
 - **Output grouping is literal.** Messages that embed process ids, addresses
   or timings count as different outputs on every run.
 - **No torch version.** Traces don't record it.
