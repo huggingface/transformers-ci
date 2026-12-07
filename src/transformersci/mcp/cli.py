@@ -22,6 +22,7 @@ from transformersci.mcp.client import (
     DEFAULT_REPOSITORY,
     DashboardClient,
     DashboardError,
+    TRACEBACK_TAIL_CHARS,
 )
 
 
@@ -49,7 +50,18 @@ def _parser() -> argparse.ArgumentParser:
         "--compact",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="one-line JSON",
+        help="one-line JSON (the default when stdout is not a terminal)",
+    )
+    common.add_argument(
+        "--pretty",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="indented JSON (the default on a terminal)",
+    )
+    common.add_argument(
+        "--fields",
+        default=argparse.SUPPRESS,
+        help="comma-separated keys to keep, dotted for nested ones, e.g. details.parsed,device",
     )
     for action in common._actions:
         parser._add_action(action)
@@ -66,7 +78,19 @@ def _parser() -> argparse.ArgumentParser:
         "--run", help="GitHub Actions run id (default: latest failing run, 7 days)"
     )
     p.add_argument("--trace", help="trace id instead of --run")
-    p.add_argument("--max-chars", type=int, default=30000)
+    p.add_argument(
+        "--max-chars",
+        type=int,
+        default=TRACEBACK_TAIL_CHARS,
+        help=f"traceback tail to keep (default {TRACEBACK_TAIL_CHARS})",
+    )
+    p.add_argument(
+        "--traceback",
+        action="store_const",
+        const=200000,
+        dest="max_chars",
+        help="the whole traceback",
+    )
 
     p = sub.add_parser("history", help="a test's recent runs and output periods")
     p.add_argument("nodeid")
@@ -179,6 +203,35 @@ def run(args: argparse.Namespace, client: DashboardClient) -> Any:
     return commands[a.command]()
 
 
+_MISSING = object()
+
+
+def _pick(value: Any, path: list[str]) -> Any:
+    """``path`` inside ``value``; a list maps over its items (``details.parsed``)."""
+    if not path:
+        return value
+    if isinstance(value, list):
+        picked = [_pick(item, path) for item in value]
+        picked = [item for item in picked if item is not _MISSING]
+        return picked if picked else _MISSING
+    if isinstance(value, dict) and path[0] in value:
+        return _pick(value[path[0]], path[1:])
+    return _MISSING
+
+
+def select_fields(result: dict, fields: str) -> dict:
+    """Keep only ``fields`` (comma-separated, dotted for nested keys)."""
+    selected = {}
+    for field in (f.strip() for f in fields.split(",")):
+        if not field:
+            continue
+        value = _pick(result, field.split("."))
+        if value is _MISSING:
+            raise KeyError(f"no field {field}; top-level keys: {', '.join(result)}")
+        selected[field] = value
+    return selected
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     client = DashboardClient(
@@ -189,7 +242,17 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, DashboardError) as error:
         print(f"tci {args.command}: {error}", file=sys.stderr)
         return 1
-    json.dump(result, sys.stdout, indent=None if getattr(args, "compact", False) else 2)
+    fields = getattr(args, "fields", None)
+    if fields and isinstance(result, dict):
+        try:
+            result = select_fields(result, fields)
+        except KeyError as error:
+            print(f"tci {args.command}: {error.args[0]}", file=sys.stderr)
+            return 1
+    pretty = getattr(args, "pretty", False) or (
+        sys.stdout.isatty() and not getattr(args, "compact", False)
+    )
+    json.dump(result, sys.stdout, indent=2 if pretty else None)
     sys.stdout.write("\n")
     return 0
 

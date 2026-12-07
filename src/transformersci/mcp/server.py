@@ -30,6 +30,7 @@ from transformersci.mcp.client import (
     DEFAULT_REPOSITORY,
     DashboardClient,
     DashboardError,
+    TRACEBACK_TAIL_CHARS,
 )
 
 INSTRUCTIONS = """\
@@ -155,10 +156,17 @@ def build_server(client: DashboardClient | None = None) -> MCPServer:
             str | None,
             Field(description="32-hex trace id, if you have it instead of run_id"),
         ] = None,
-        max_chars: Annotated[int, Field(ge=1000, le=200000)] = 30000,
+        max_chars: Annotated[
+            int,
+            Field(
+                ge=500,
+                le=200000,
+                description="traceback tail to keep; raise it only if the tail is not enough",
+            ),
+        ] = TRACEBACK_TAIL_CHARS,
     ) -> dict[str, Any]:
         """The actual failure of one test in one CI run: exception type, full
-        message, traceback (tail kept if long), actual/expected pre-parsed when
+        message, the traceback's last max_chars characters, actual/expected pre-parsed when
         the message is an assertEqual / assert == / tensor-mismatch shape, the
         environment (commit, python, runner, GPU) and the device with its
         Expectations key, e.g. expectations_key ["cuda", [8, 6]] /

@@ -381,3 +381,36 @@ def test_custom_assert_message_is_split_off():
     assert (single["actual"], single["expected"]) == ("'calm'", "'stretch'")
     assert single["custom_message"] == "Decoded output: calm"
     assert "custom_message" not in c.parse_assertion("'a' != 'b'")
+
+
+def test_cli_failure_is_lean_by_default(monkeypatch, capsys):
+    from transformersci.mcp import cli
+
+    seen = {}
+
+    def fake(self, nodeid, trace, run, max_chars):
+        seen["max_chars"] = max_chars
+        return {"test_nodeid": nodeid, "parsed": {"actual": "a"}, "device": {}}
+
+    monkeypatch.setattr(cli.DashboardClient, "test_failure", fake)
+    assert cli.main(["failure", "tests/a.py::t", "--trace", "0" * 32]) == 0
+    out = capsys.readouterr().out
+    assert seen["max_chars"] == 2000
+    assert "\n" not in out.strip()  # piped: one line
+    assert (
+        cli.main(["failure", "tests/a.py::t", "--traceback", "--fields", "parsed"]) == 0
+    )
+    assert seen["max_chars"] == 200000
+    assert json.loads(capsys.readouterr().out) == {"parsed": {"actual": "a"}}
+    assert cli.main(["failure", "tests/a.py::t", "--fields", "nope"]) == 1
+    assert "top-level keys: test_nodeid, parsed, device" in capsys.readouterr().err
+
+
+def test_select_fields_follows_dots_through_lists():
+    from transformersci.mcp.cli import select_fields
+
+    result = {"details": [{"parsed": {"actual": "a"}}, {"x": 1}], "device": {"k": 1}}
+    assert select_fields(result, "details.parsed, device.k") == {
+        "details.parsed": [{"actual": "a"}],
+        "device.k": 1,
+    }

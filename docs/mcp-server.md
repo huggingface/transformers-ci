@@ -48,7 +48,7 @@ The key is the pytest node id, exactly as pytest prints it.
 
 | Tool | Answers |
 |------|---------|
-| `test_failure(test_nodeid, run_id \| trace_id)` | The failure: exception type, full message, traceback, actual/expected when the message is an `assertEqual` / `assert ==` / tensor-mismatch shape (rebuilt in full from unittest's diff when it elided them), environment (commit, Python, runner, GPU) and the device with its Expectations key, `expectations_key: ["cuda", [8, 6]]` / `expectations_key_python: '("cuda", (8, 6))'` on A10G. With neither id, the latest failing run of the last 7 days (`resolved_from` says so) |
+| `test_failure(test_nodeid, run_id \| trace_id)` | The failure: exception type, full message, the traceback's last `max_chars` (default 2000) characters, actual/expected when the message is an `assertEqual` / `assert ==` / tensor-mismatch shape (rebuilt in full from unittest's diff when it elided them), environment (commit, Python, runner, GPU) and the device with its Expectations key, `expectations_key: ["cuda", [8, 6]]` / `expectations_key_python: '("cuda", (8, 6))'` on A10G. With neither id, the latest failing run of the last 7 days (`resolved_from` says so) |
 | `test_history(test_nodeid, days, scope)` | Every recent execution of the test (`scope`: all runs, `main` only, or `prs` only): outcome, run, trace, branch/PR, job, device, failure message and parsed actual/expected. `output_periods` groups failing runs by actual output with first/last seen and devices (one period = steady drift, several = flaky or drifting); `last_passed_at` / `last_failed_at` bound a regression |
 | `run_failures(run_id, job)` | The failing tests of one run |
 | `pr_ci_status(pr)` | A PR's CPU PR-CI and Nvidia run-slow lanes: jobs and failing tests |
