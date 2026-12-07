@@ -199,6 +199,8 @@ Dashboard GitHub sign-in, user profiles and CLI authorization: [setup and API](d
 
 CI results from the shell or an agent: [`tci`](docs/tci.md) (CLI) and the [MCP server](docs/mcp-server.md).
 
+Whether the `tci` CLI changes a coding agent's cost and answer on real failures: [A/B results](docs/agent-tooling-comparison.md).
+
 ## @askserge in Slack and on failure pages
 
 See the [infra handoff and rollout guide](https://github.com/huggingface/transformers-ci-playbooks/blob/main/dashboard/playbooks/askserge-deployment.md) for prerequisites,
