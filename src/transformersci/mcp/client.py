@@ -32,6 +32,13 @@ MAX_QUEUE_NODEIDS = 60
 TRACE_ID = re.compile(r"[0-9a-fA-F]{1,32}")
 
 
+INCOMPLETE = (
+    "the dashboard's Tempo search failed or hit its limit for part of the window, "
+    "so runs are missing: counts, periods and 'no failing run' cannot be trusted. "
+    "Retry in a minute (the dashboard rebuilds it)"
+)
+
+
 class DashboardError(Exception):
     """The dashboard answered with an error, or could not be reached."""
 
@@ -166,6 +173,7 @@ def parse_assertion(message: str) -> dict[str, Any] | None:
             if found:
                 summary[key] = found.group(1).strip()
         return {"kind": "tensor_mismatch", **summary}
+    text, custom_message = _split_custom_message(text)
     first = text.split("\n\n", 1)[0]
     for kind, pattern in (
         ("sequence", _DIFFERS),
@@ -199,8 +207,41 @@ def parse_assertion(message: str) -> dict[str, Any] | None:
                         "; unittest elided part of the values ([N chars]): read "
                         "the full lines from exception_message"
                     )
+            if custom_message is not None:
+                parsed["custom_message"] = custom_message
             return parsed
     return None
+
+
+_DIFF_PREFIXES = ("- ", "+ ", "  ", "? ")
+_SINGLE_LINE_MSG = re.compile(r"(.* != .*?['\"\]\)}>]) : (.*)", re.DOTALL)
+
+
+def _split_custom_message(text: str) -> tuple[str, str | None]:
+    """Take off the msg of ``assertEqual(a, b, msg)``.
+
+    unittest appends ``" : " + msg`` to its standard message: after the closing
+    quote on one line (``'a' != 'b' : msg``), or after the diff's last line,
+    on that line when the values do not end with a newline (``- Pe : msg``).
+    Left in, it reads as part of the actual/expected value.
+    """
+    lines = text.split("\n")
+    diff = [i for i, line in enumerate(lines) if i and line.startswith(_DIFF_PREFIXES)]
+    if diff:
+        last = diff[-1]
+        body = lines[last][2:]
+        if " : " in body and not lines[last].startswith("? "):
+            content, _, start = body.partition(" : ")
+            message = "\n".join([start, *lines[last + 1 :]])
+            return "\n".join([*lines[:last], lines[last][:2] + content]), message
+        if last + 1 < len(lines) and lines[last + 1].startswith(" : "):
+            message = "\n".join([lines[last + 1][3:], *lines[last + 2 :]])
+            return "\n".join(lines[: last + 1]), message
+        return text, None
+    found = _SINGLE_LINE_MSG.match(text)
+    if found:
+        return found.group(1), found.group(2)
+    return text, None
 
 
 def _from_diff(text: str) -> tuple[str, str] | None:
@@ -420,8 +461,11 @@ class DashboardClient:
     def _trace_for_run(self, test_nodeid: str, run_id: str | None) -> tuple[str, str]:
         """(trace_id, how it was found). No run_id: the latest failing run."""
         if not run_id:
-            runs = self.test_history(test_nodeid, days=7).get("runs") or []
+            history = self.test_history(test_nodeid, days=7)
+            runs = history.get("runs") or []
             failed = [r for r in runs if r.get("outcome") != "passed"]
+            if not failed and history.get("incomplete"):
+                raise DashboardError(INCOMPLETE)
             if not failed:
                 raise DashboardError(
                     f"no failing run of {test_nodeid} in the last 7 days "
@@ -429,11 +473,16 @@ class DashboardClient:
                 )
             return failed[0]["trace_id"], "latest failing run in the last 7 days"
         # Most questions are about a recent run: a short search is much cheaper.
+        incomplete = False
         for days in (3, 14):
-            runs = self.test_history(test_nodeid, days=days, run_id=run_id).get("runs")
+            history = self.test_history(test_nodeid, days=days, run_id=run_id)
+            incomplete = incomplete or bool(history.get("incomplete"))
+            runs = history.get("runs")
             if runs:
                 failed = [r for r in runs if r.get("outcome") != "passed"]
                 return (failed or runs)[0]["trace_id"], f"run {run_id}"
+        if incomplete:
+            raise DashboardError(INCOMPLETE)
         raise DashboardError(
             f"no trace of {test_nodeid} in run {run_id} in the last 14 days "
             "(Tempo keeps about two weeks)"
@@ -470,6 +519,9 @@ class DashboardClient:
             if parsed:
                 run["parsed"] = parsed
         data["output_periods"] = output_periods(runs)
+        if data.get("incomplete"):
+            # Never let a failed search read as "no runs" / "never failed".
+            data["warning"] = INCOMPLETE
         data["total_runs"] = len(runs)
         data["runs"] = runs[: max(1, limit)]
         data["returned_runs"] = len(data["runs"])

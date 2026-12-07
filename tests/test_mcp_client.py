@@ -351,3 +351,34 @@ def test_missing_extra_names_the_extra(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "integration-failure-triage needs the [agentic] extra" in err
     assert "transformers-ci[agentic]" in err
+
+
+def test_incomplete_history_is_never_read_as_no_failures():
+    client, _ = make({"/failure/history": (200, {"runs": [], "incomplete": True})})
+    assert "cannot be trusted" in client.test_history(NODE)["warning"]
+    with pytest.raises(c.DashboardError, match="cannot be trusted"):
+        client.test_failure(NODE)
+    with pytest.raises(c.DashboardError, match="cannot be trusted"):
+        client.test_failure(NODE, run_id="123")
+    complete, _ = make({"/failure/history": (200, {"runs": [], "incomplete": False})})
+    assert "warning" not in complete.test_history(NODE)
+
+
+def test_custom_assert_message_is_split_off():
+    # assertEqual(output, EXPECTED, f"Decoded output: {output}"), values with no
+    # trailing newline: unittest glues " : msg" onto the diff's last line.
+    message = (
+        "'Sure[30 chars]waters calm,\\nPe' != 'Sure[30 chars]waters stretch,\\nPe'\n"
+        "  Sure, here is a haiku:\n"
+        "- Silent waters calm,\n"
+        "+ Silent waters stretch,\n"
+        "- Pe : Decoded output: Sure, here is a haiku:"
+    )
+    parsed = c.parse_assertion(message)
+    assert parsed["actual"] == "Sure, here is a haiku:\nSilent waters calm,\nPe"
+    assert parsed["expected"] == "Sure, here is a haiku:\nSilent waters stretch,"
+    assert parsed["custom_message"] == "Decoded output: Sure, here is a haiku:"
+    single = c.parse_assertion("'calm' != 'stretch' : Decoded output: calm")
+    assert (single["actual"], single["expected"]) == ("'calm'", "'stretch'")
+    assert single["custom_message"] == "Decoded output: calm"
+    assert "custom_message" not in c.parse_assertion("'a' != 'b'")
