@@ -157,3 +157,51 @@ def test_window_failing_twice_is_reported():
     body = th.fetch(NODE, search, service_name="s", repository="r", days=3, now=1e6)
     assert body["incomplete"] is True
     assert (body["failed_windows"], body["full_windows"]) == (3, 0)
+
+
+def test_struggling_tempo_stops_the_build():
+    # Tempo failing everything: give up after a few searches, retry nothing.
+    calls = []
+
+    def search(traceql, start, end):
+        calls.append(start)
+        raise TimeoutError("overloaded")
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=90, now=1e7)
+    assert body["incomplete"] is True and body["gave_up"] is True
+    assert body["failed_windows"] == 90
+    # The workers already in flight may finish, nothing new starts after that.
+    assert len(calls) < th.MAX_FAILED_WINDOWS + th.SEARCH_WORKERS
+
+
+def test_build_stops_at_its_deadline():
+    ticks = iter(range(0, 10_000, 100))  # every clock read is 100 s later
+    calls = []
+
+    def search(traceql, start, end):
+        calls.append(start)
+        return {"traces": []}
+
+    body = th.fetch(
+        NODE,
+        search,
+        service_name="s",
+        repository="r",
+        days=30,
+        now=1e7,
+        clock=lambda: next(ticks),
+    )
+    assert body["gave_up"] is True and body["incomplete"] is True
+    assert len(calls) < 30
+
+
+def test_healthy_build_does_not_give_up():
+    body = th.fetch(
+        NODE,
+        lambda q, s, e: {"traces": []},
+        service_name="s",
+        repository="r",
+        days=14,
+        now=1e7,
+    )
+    assert body["gave_up"] is False and body["incomplete"] is False
