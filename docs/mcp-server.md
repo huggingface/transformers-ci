@@ -31,7 +31,7 @@ caches it once built.
 ## CLI
 
 Agents with a shell can skip MCP: `tci` is the same client, JSON on stdout,
-errors on stderr with exit 1, and it needs no extra.
+errors on stderr with exit 1, and it needs no extra. Full guide: [tci.md](tci.md).
 
 ```bash
 tci failure tests/models/x/test_modeling_x.py::XTest::test_y --run 47598193027

@@ -177,22 +177,30 @@ def fetch(
     )
     end = int(now if now is not None else time.time())
     windows = [(end - (d + 1) * 86400, end - d * 86400) for d in range(days)]
-    incomplete = False
+    full_windows = 0
 
-    def one(window: tuple[int, int]) -> list[dict]:
-        nonlocal incomplete
+    def one(window: tuple[int, int]) -> list[dict] | None:
+        """The window's rows, or None when the search failed."""
+        nonlocal full_windows
         try:
             payload = search(traceql, *window)
         except Exception:
-            incomplete = True
-            return []
+            return None
         traces = payload.get("traces") if isinstance(payload, dict) else None
         if isinstance(traces, list) and len(traces) >= SEARCH_LIMIT:
-            incomplete = True
+            full_windows += 1
         return parse_search(payload, nodeid)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        found = [row for rows in pool.map(one, windows) for row in rows]
+        results = list(pool.map(one, windows))
+    # A cold search occasionally outlives the timeout; the retry usually finds
+    # Tempo warm. One at a time, so a struggling Tempo is not hit 4-wide again.
+    for index, rows in enumerate(results):
+        if rows is None:
+            results[index] = one(windows[index])
+    failed_windows = sum(1 for rows in results if rows is None)
+    incomplete = bool(failed_windows or full_windows)
+    found = [row for rows in results if rows for row in rows]
     unique = {(r["trace_id"], r["started_at"]): r for r in found}
     runs = sorted(unique.values(), key=lambda r: r["started_at"], reverse=True)
     counts: dict[str, int] = {}
@@ -209,6 +217,10 @@ def fetch(
         "scope": scope,
         "run_id": run_id,
         "incomplete": incomplete,
+        # Why incomplete: day windows whose search failed twice, or hit the limit.
+        "failed_windows": failed_windows,
+        "full_windows": full_windows,
+        "generated_at": end,
         "counts": counts,
         # How many distinct failure messages: 1 = steady, >1 = output drifting.
         "distinct_messages": len(messages),

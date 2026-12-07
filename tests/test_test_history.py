@@ -96,3 +96,30 @@ def test_fetch_marks_failed_search_incomplete():
 
     body = th.fetch(NODE, search, service_name="s", repository="r", days=2, now=1e6)
     assert body["incomplete"] is True and body["runs"] == []
+
+
+def test_failed_window_is_retried_once():
+    day = 86400
+    now = 10 * day
+    calls = []
+
+    def search(traceql, start, end):
+        calls.append(start)
+        if start == now - day and calls.count(start) == 1:
+            raise TimeoutError("cold")
+        return payload(span("error", start + 10, 30, "'a' != 'b'"))
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=2, now=now)
+    assert body["incomplete"] is False and body["failed_windows"] == 0
+    assert len(body["runs"]) == 2
+    assert calls.count(now - day) == 2  # retried, and only that window
+    assert calls.count(now - 2 * day) == 1
+
+
+def test_window_failing_twice_is_reported():
+    def search(traceql, start, end):
+        raise TimeoutError("down")
+
+    body = th.fetch(NODE, search, service_name="s", repository="r", days=3, now=1e6)
+    assert body["incomplete"] is True
+    assert (body["failed_windows"], body["full_windows"]) == (3, 0)

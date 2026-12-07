@@ -6648,6 +6648,12 @@ def _prefetch_queue_history(pr: str, cpu_rows: list[dict]) -> None:
 # Merge-queue history costs a few Tempo searches per PR view and moves slowly
 # (a queue run every ~40 min), so it is cached far longer than other responses.
 _QUEUE_HISTORY_CACHE_TTL_SECONDS = 600.0
+# /failure/history: the per-search timeout, and the last complete answer per
+# query, so a partial rebuild never replaces it.
+_TEST_HISTORY_SEARCH_TIMEOUT_SECONDS = 45.0
+_TEST_HISTORY_COMPLETE_MAX = 500
+_test_history_complete: OrderedDict[str, bytes] = OrderedDict()
+_test_history_complete_lock = threading.Lock()
 # Past that, an old answer is still shown at once while a fresh one is built.
 _QUEUE_HISTORY_STALE_SECONDS = 6 * 3600.0
 
@@ -10725,7 +10731,12 @@ class MetricsHandler(BaseHTTPRequestHandler):
                     "spss": test_history.SPANS_PER_TRACE,
                 }
             )
-            return _http_get_json(f"{base_url}/api/search?{query}")
+            # On demand, unlike the render loop: a cold one-day search can take
+            # longer than the shared HTTP timeout (20s in prod).
+            return _http_get_json(
+                f"{base_url}/api/search?{query}",
+                timeout=max(_http_timeout(), _TEST_HISTORY_SEARCH_TIMEOUT_SECONDS),
+            )
 
         def build() -> tuple[bytes, bool]:
             body = test_history.fetch(
@@ -10739,7 +10750,27 @@ class MetricsHandler(BaseHTTPRequestHandler):
                 run_id=run_id,
                 scope=scope,
             )
-            return json.dumps(body).encode(), body["incomplete"]
+            if not body["incomplete"]:
+                payload = json.dumps(body).encode()
+                with _test_history_complete_lock:
+                    _test_history_complete[key] = payload
+                    _test_history_complete.move_to_end(key)
+                    while len(_test_history_complete) > _TEST_HISTORY_COMPLETE_MAX:
+                        _test_history_complete.popitem(last=False)
+                return payload, False
+            with _test_history_complete_lock:
+                previous = _test_history_complete.get(key)
+            if previous is not None:
+                # A partial rebuild must not replace a complete answer: serve the
+                # last complete one (its generated_at says how old) and rebuild
+                # on the next request.
+                kept = json.loads(previous)
+                kept["note"] = (
+                    "the latest rebuild was incomplete; this is the last complete "
+                    "result, from generated_at"
+                )
+                return json.dumps(kept).encode(), True
+            return json.dumps(body).encode(), True
 
         key = hashlib.sha256(
             "\n".join([nodeid, run_id, scope, str(days)]).encode()

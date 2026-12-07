@@ -398,3 +398,34 @@ def test_failure_json_format_returns_details_not_html(server, monkeypatch):
     # Without format=json the page is unchanged.
     with urlopen(server + "/failure?" + query.replace("format=json", "")) as response:
         assert response.headers["Content-Type"].startswith("text/html")
+
+
+def test_history_partial_rebuild_keeps_last_complete_answer(server, monkeypatch):
+    results = [
+        {"runs": [{"outcome": "failed"}], "incomplete": False, "generated_at": 1},
+        {"runs": [], "incomplete": True, "generated_at": 2},
+    ]
+    monkeypatch.setattr(te.test_history, "fetch", lambda *a, **k: dict(results.pop(0)))
+    te._test_history_complete.clear()
+    query = urlencode({"test_nodeid": NODE, "days": 3})
+    key_prefix = "test-history:"
+
+    def get():
+        with urlopen(server + "/failure/history?" + query) as response:
+            return json.load(response)
+
+    assert get()["runs"] == [{"outcome": "failed"}]
+    # Expire the cached answer so the next request rebuilds in the caller.
+    with te._swr_lock:
+        for key in [k for k in te._swr_cache if k.startswith(key_prefix)]:
+            del te._swr_cache[key]
+    body = get()
+    assert body["runs"] == [{"outcome": "failed"}] and body["generated_at"] == 1
+    assert "last complete result" in body["note"]
+    te._test_history_complete.clear()
+
+
+def test_history_rejects_bad_input(server):
+    with pytest.raises(HTTPError) as err:
+        urlopen(server + "/failure/history?test_nodeid=nope")
+    assert err.value.code == 400
