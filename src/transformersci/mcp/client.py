@@ -487,9 +487,10 @@ class DashboardClient:
                 )
             return failed[0]["trace_id"], "latest failing run in the last 7 days"
         # Most questions are about a recent run: a short search is much cheaper.
+        # No wider: a multi-week search is heavy on Tempo's memory (14 days took
+        # it from 4.6 to 13.8 GiB), and an older run is better found by trace id.
         incomplete = False
-        # Most questions are about a recent run; a 90-day search is the slow last resort.
-        for days in (3, 14, 90):
+        for days in (3, 14):
             history = self.test_history(test_nodeid, days=days, run_id=run_id)
             incomplete = incomplete or bool(history.get("incomplete"))
             runs = history.get("runs")
@@ -499,8 +500,8 @@ class DashboardClient:
         if incomplete:
             raise DashboardError(INCOMPLETE)
         raise DashboardError(
-            f"no trace of {test_nodeid} in run {run_id} in the last 90 days "
-            "(Tempo's retention)"
+            f"no trace of {test_nodeid} in run {run_id} in the last 14 days; "
+            "for an older run pass its trace_id (tci history --days N lists them)"
         )
 
     def test_history(

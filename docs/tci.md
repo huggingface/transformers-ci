@@ -239,7 +239,9 @@ Nothing goes to stdout then, so `| jq` gets no partial JSON.
 ## Limits
 
 - **90 days of history.** Test history comes from Tempo, which keeps 90 days,
-  so `--days` goes up to 90 (default 7).
+  so `--days` goes up to 90 (default 7). Searches past two weeks are heavy on
+  Tempo: ask for them only when you need them. `tci failure --run ID` looks
+  back 14 days; for an older run, pass `--trace`.
 - **A first history search is slow.** It takes 15–30 s for a week, and a
   minute or more past two weeks. The dashboard caches the result, so if `tci`
   times out and says to retry, the next try is fast.
