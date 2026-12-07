@@ -293,11 +293,11 @@ def test_failure_without_run_and_no_failure_says_so():
         client.test_failure(NODE)
 
 
-def test_run_lookup_widens_three_fourteen_ninety_days():
+def test_run_lookup_widens_three_then_fourteen_days():
     client, fake = make({"/failure/history": history_payload([])})
-    with pytest.raises(c.DashboardError, match="last 90 days"):
+    with pytest.raises(c.DashboardError, match="last 14 days; .*trace_id"):
         client.test_failure(NODE, run_id="123")
-    assert [u.split("days=")[1].split("&")[0] for u in fake.urls] == ["3", "14", "90"]
+    assert [u.split("days=")[1].split("&")[0] for u in fake.urls] == ["3", "14"]
 
 
 def test_timeout_is_a_readable_error(monkeypatch):
