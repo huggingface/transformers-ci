@@ -595,6 +595,7 @@ class DashboardClient:
         model: str | None = None,
         job: str | None = None,
         search: str | None = None,
+        signal: str | None = None,
         sticky_only: bool = False,
         include_cleared: bool = False,
         unclaimed_only: bool = False,
@@ -619,6 +620,8 @@ class DashboardClient:
             if needle and needle not in (
                 f"{row.get('nodeid', '')} {row.get('signal', '')}".lower()
             ):
+                return False
+            if signal and row.get("signal") != signal:
                 return False
             return True
 
@@ -647,6 +650,7 @@ class DashboardClient:
             # or an empty answer reads as "never failed".
             "hidden_cleared_rows": len(candidates) - len(matched),
             "returned_rows": len(out),
+            "truncated": len(out) < len(matched),
             "matched_by_category": categories,
             "dashboard_url": self.url("/project-health"),
             "rows": out,

@@ -133,7 +133,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--category", choices=("failure", "slow"))
     p.add_argument("--model")
     p.add_argument("--job")
-    p.add_argument("--search")
+    p.add_argument("--search", help="substring match over nodeid + signal")
+    p.add_argument("--signal", help="exact match on the error signal, e.g. torch.OutOfMemoryError")
     p.add_argument("--sticky", action="store_true")
     p.add_argument("--include-cleared", action="store_true")
     p.add_argument("--unclaimed", action="store_true")
@@ -186,6 +187,7 @@ def run(args: argparse.Namespace, client: DashboardClient) -> Any:
             a.model,
             a.job,
             a.search,
+            a.signal,
             a.sticky,
             a.include_cleared,
             a.unclaimed,
