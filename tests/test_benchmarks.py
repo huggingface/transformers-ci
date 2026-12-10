@@ -81,6 +81,53 @@ def rows():
     return daily + ab, proc
 
 
+def rustlib_rows():
+    """Published rustlib rows (two daily groups) for a tokenize and a safetensors scenario."""
+    base = {
+        "label": "daily-rustlib",
+        "source": "main",
+        "commit_id": "d" * 40,
+        "commit_subject": "main",
+        "cpu_model": "Xeon",
+        "success": True,
+    }
+    out = []
+    for day in (21, 22):
+        for run in (1, 2):
+            out.append(
+                dict(
+                    base,
+                    group_id=f"day-{day}",
+                    started_at=f"2026-11-{day}T03:00:00Z",
+                    run=run,
+                    name="tok-llama-b32-s128-batch",
+                    bench="tokenize",
+                    tokenizer="meta-llama/Llama-2-7b-hf",
+                    batch_size=32,
+                    seq_len=128,
+                    mode="batch",
+                    tokens_per_s=5.0e6 + run,
+                    tokenizers_version="0.23.3",
+                )
+            )
+            out.append(
+                dict(
+                    base,
+                    group_id=f"day-{day}",
+                    started_at=f"2026-11-{day}T03:00:00Z",
+                    run=run,
+                    name="st-512mb-torch",
+                    bench="safetensors",
+                    size_mb=512.0,
+                    loader="torch",
+                    cache="warm",
+                    mb_per_s=25000.0 + run,
+                    safetensors_version="0.8.0",
+                )
+            )
+    return out
+
+
 @pytest.fixture
 def snapshot(tmp_path, monkeypatch):
     build = pytest.importorskip("tperf.dashboard.build")
@@ -120,6 +167,35 @@ def test_daily_python_filters_and_svg(snapshot):
     assert "120 ms" not in filtered
     _, empty = page.render("/benchmarks/main", {"model": ["unknown"]})
     assert "No daily series match" in empty
+
+
+def test_rustlib_section_renders(tmp_path, monkeypatch):
+    build = pytest.importorskip("tperf.dashboard.build")
+    monkeypatch.setattr(build, "pr_titles", lambda prs: {})
+    data, processors = rows()
+    pages = refresh.finite(build.build(data, processors, {}, rustlib_rows()))
+    path = tmp_path / "snapshot.json"
+    path.write_text(
+        json.dumps(
+            {
+                "dataset": refresh.DATASET,
+                "revision": "c" * 40,
+                "updated_at": time.time(),
+                "pages": pages,
+            },
+            allow_nan=False,
+        )
+    )
+    monkeypatch.setenv("TCI_BENCHMARK_SNAPSHOT", str(path))
+    status, html = page.render("/benchmarks/main", {})
+    assert status == 200
+    # the new section, its nav anchor, and each library's own metric/unit rendered
+    assert "Rust libraries (tokenizers, safetensors)" in html
+    assert 'id="rustlib"' in html
+    assert "tok/s" in html and "MB/s" in html
+    assert (
+        "not available for this series" not in html
+    )  # per-series metric resolves, no fallback miss
 
 
 def test_missing_invalid_and_stale_snapshot(tmp_path, monkeypatch, snapshot):

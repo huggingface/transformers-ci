@@ -53,7 +53,7 @@ pytest-plugin = [
 benchmarks = [
   # Shared analysis with the performance Space (daily series and paired A/B CIs).
   # The HTTP server stays stdlib-only; only the snapshot refresher needs this extra.
-  "transformers-perf[dashboard] @ https://github.com/huggingface/transformers-perf/archive/c1b4b1d5134a0a860bd65e8f895aef8ac8267295.zip ; python_version >= '3.11'",
+  "transformers-perf[dashboard] @ https://github.com/huggingface/transformers-perf/archive/d94d1d3d9ab16ec6be2556f228ca43aff37cede1.zip ; python_version >= '3.11'",
 ]
 publish = [
   "huggingface_hub[cli,hf_xet]",
