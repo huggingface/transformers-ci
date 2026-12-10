@@ -69,7 +69,11 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
             dataset,
             repo_type="dataset",
             revision=revision,
-            allow_patterns=["data/*/*.parquet", "processors/*/*.parquet"],
+            allow_patterns=[
+                "data/*/*.parquet",
+                "processors/*/*.parquet",
+                "rustlib/*/*.parquet",
+            ],
         )
     )
 
@@ -82,7 +86,7 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
 
     files = HfApi().list_repo_files(dataset, repo_type="dataset", revision=revision)
     reports = {m.group(2): m.group(1) for m in map(MEMORY_REPORT.fullmatch, files) if m}
-    pages = build(rows("data"), rows("processors"), reports)
+    pages = build(rows("data"), rows("processors"), reports, rows("rustlib"))
     memory = pages.pop("_memory", {})
     payload = finite(
         {

@@ -356,6 +356,7 @@ def daily(data, params, theme="dark"):
         "Serve": "serve",
         "Multimodal processors (CPU)": "processors",
         "Multimodal encoders (GPU, bf16)": "encoders",
+        "Rust libraries (tokenizers, safetensors)": "rustlib",
     }
     groups = dict(
         sorted(
@@ -406,6 +407,9 @@ def daily(data, params, theme="dark"):
                 if name == "Serve"
                 else "time"
                 if name == "Multimodal processors (CPU)"
+                # each Rust-library series carries its own metric (tok/s for tokenize, MB/s for safetensors)
+                else s["metric"]
+                if name == "Rust libraries (tokenizers, safetensors)"
                 else proc_metric
             )
             meta = (
