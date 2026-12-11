@@ -360,6 +360,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     report = root / "memory/2026-11/day-22"
     report.mkdir(parents=True)
     (report / "report.html").write_text("<!doctype html><p>peak 1.9 GB</p>")
+    (report / "kernel-timeline.html").write_text("older kernel-only timeline")
     (report / "host-flamegraph.html").write_text("<script>flame()</script>")
     (report / "profile.json").write_text(
         json.dumps(
@@ -409,6 +410,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     files = [
         "data/2026-11/rows.parquet",
         "memory/2026-11/day-22/report.html",
+        "memory/2026-11/day-22/kernel-timeline.html",
         "memory/2026-11/day-22/host-flamegraph.html",
         "memory/2026-11/day-22/profile.json",
         "memory/2026-11/day-22/gpu_snapshot.pickle.gz",

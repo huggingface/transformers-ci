@@ -129,7 +129,10 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
         for group, directory in memory.items():
             target = dest / group
             target.mkdir(parents=True, exist_ok=True)
+            has_trace = f"{directory}/device_trace.json.gz" in files
             for name in MEMORY_FILES:
+                if name == "kernel-timeline.html" and has_trace:
+                    continue
                 source = root / directory / name
                 if source.is_file():
                     destination = target / name
@@ -160,15 +163,15 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                 local = legacy_firefox_profile(root / directory, target)
                 if local:
                     profile_links["firefox_profile"] = local
-            if f"{directory}/kernel-timeline.html" in files:
-                profile_links["kernel_timeline"] = "kernel-timeline.html"
-            elif "device_trace" in profile_links:
+            if has_trace:
                 trace = root / directory / "device_trace.json.gz"
                 cached_artifact(
                     target / "kernel-timeline.html",
                     [trace],
                     lambda out: write_timeline(trace, out),
                 )
+                profile_links["kernel_timeline"] = "kernel-timeline.html"
+            elif f"{directory}/kernel-timeline.html" in files:
                 profile_links["kernel_timeline"] = "kernel-timeline.html"
             render_memory_report(target, profile_links)
     if dest.is_dir():
