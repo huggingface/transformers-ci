@@ -345,6 +345,8 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     if "reports" not in build.build.__code__.co_varnames:
         pytest.skip("pinned transformers-perf predates memory reports")
     monkeypatch.setattr(build, "pr_titles", lambda prs: {})
+    monkeypatch.setattr(build, "time_reports", lambda dataset: {"day-22"})
+    monkeypatch.setattr(build, "annotate_report_warnings", lambda series, dataset: None)
     data, processors = rows()
     root = tmp_path / "hub"
     for folder, items in [("data", data), ("processors", processors)]:
@@ -435,6 +437,15 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         assert status == 200 and headers == {} and "<script" not in time_html
         assert "Python time" in time_html and "app.py:1 main&lt;b&gt;" in time_html
         assert 'href="python.folded"' in time_html and 'href="report.html"' in time_html
+        from urllib.parse import quote
+
+        stack_url = hub.hf_hub_url(
+            refresh.DATASET,
+            "memory/2026-11/day-22/python.folded",
+            repo_type="dataset",
+            revision="rev",
+        )
+        assert "#profileURL=" + quote(stack_url, safe="") in time_html
         status, daily_html = page.render("/benchmarks/main", {})
         assert 'href="/benchmarks/memory/day-22/time.html"' in daily_html
         assert ">Time report</a>" in daily_html

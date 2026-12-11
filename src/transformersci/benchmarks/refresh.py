@@ -107,7 +107,7 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
 def copy_memory_reports(dataset, revision, memory, dest):
     """The linked reports into dest/<group>/ (before the snapshot that links them
     is written), then every other group out."""
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import hf_hub_url, snapshot_download
 
     if memory:
         wanted = [f"{d}/{name}" for d in memory.values() for name in MEMORY_FILES]
@@ -128,14 +128,20 @@ def copy_memory_reports(dataset, revision, memory, dest):
                     temp = target / (name + ".tmp")
                     shutil.copyfile(source, temp)
                     temp.replace(target / name)
-            render_memory_report(target)
+            stacks = hf_hub_url(
+                dataset,
+                f"{directory}/python.folded",
+                repo_type="dataset",
+                revision=revision,
+            )
+            render_memory_report(target, public_stacks=stacks)
     if dest.is_dir():
         for old in dest.iterdir():
             if old.name not in memory:
                 shutil.rmtree(old, ignore_errors=True)
 
 
-def render_memory_report(target):
+def render_memory_report(target, public_stacks=None):
     """report.json ({title, css, body}) for the exporter to put inside the site's
     page, rendered by the pinned transformers-perf from the published summaries:
     no script, every value escaped; and time.json, the time report, the same way,
@@ -165,12 +171,16 @@ def render_memory_report(target):
     except ImportError:
         render_time_fragment = None
     time_json = target / "time.json"
-    if python is not None and render_time_fragment is not None:
+    if (
+        python is not None or profile.get("device")
+    ) and render_time_fragment is not None:
         # a serve run (tperf.serve.report) has no memory pass to link back to
         serve = profile.get("kind") == "serve"
         time_links = {} if serve else {"memory": "report.html"}
         if "python_stacks" in links:
             time_links["python_stacks"] = links["python_stacks"]
+            if public_stacks:
+                time_links["public_stacks"] = public_stacks
         temp = target / "time.json.tmp"
         temp.write_text(json.dumps(render_time_fragment(profile, python, time_links)))
         temp.replace(time_json)
