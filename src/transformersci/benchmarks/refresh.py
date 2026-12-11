@@ -135,9 +135,18 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
             for name in MEMORY_FILES:
                 source = root / directory / name
                 if source.is_file():
+                    destination = target / name
+                    if destination.is_file() and source.samefile(destination):
+                        continue
                     temp = target / (name + ".tmp")
-                    shutil.copyfile(source, temp)
-                    temp.replace(target / name)
+                    temp.unlink(missing_ok=True)
+                    # The Hub cache and reports share a volume in production. Link
+                    # the immutable blob itself, not the snapshot's relative symlink.
+                    try:
+                        os.link(source.resolve(), temp)
+                    except OSError:
+                        shutil.copyfile(source, temp)
+                    temp.replace(destination)
             profile_links = {
                 key: hf_hub_url(
                     dataset,
