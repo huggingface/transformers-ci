@@ -193,7 +193,7 @@ def select(name, label, choices, selected):
 
 MEMORY_PATH = re.compile(
     r"/benchmarks/memory/([A-Za-z0-9][A-Za-z0-9._-]*)/"
-    r"(report\.html|time\.html|host-flamegraph\.html|kernel-timeline\.html|memory-viz\.html|gpu_snapshot\.pickle|python\.folded|host\.firefox\.json\.gz)"
+    r"(report\.html|time\.html|host-flamegraph\.html|kernel-timeline\.html|memory-viz\.html|gpu_snapshot\.pickle|python\.folded|host\.firefox\.json\.gz|device_trace(?:_host)?\.json\.gz)"
 )
 # Pages that run scripts (memray's flamegraph, PyTorch's memory viewer) get an
 # opaque origin: their scripts cannot reach the dashboard's cookies or storage
@@ -271,7 +271,11 @@ def memory_file(path, theme="dark"):
                 "application/octet-stream",
                 {"Content-Encoding": "gzip", "Access-Control-Allow-Origin": "*"},
             )
-        if name == "host.firefox.json.gz":
+        if name in {
+            "host.firefox.json.gz",
+            "device_trace.json.gz",
+            "device_trace_host.json.gz",
+        }:
             return (
                 200,
                 (root / name).read_bytes(),

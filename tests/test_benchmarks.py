@@ -362,7 +362,20 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     (report / "report.html").write_text("<!doctype html><p>peak 1.9 GB</p>")
     (report / "host-flamegraph.html").write_text("<script>flame()</script>")
     (report / "profile.json").write_text(
-        json.dumps({"model_id": "org/model<script>", "marks": []})
+        json.dumps(
+            {
+                "model_id": "org/model<script>",
+                "marks": [],
+                "device": {
+                    "idle": {
+                        "idle_share": 0.1,
+                        "idle_ms_per_token": 0.1,
+                        "busy_ms_per_token": 0.9,
+                        "idle_ms": 1.0,
+                    }
+                },
+            }
+        )
     )
     (report / "gpu_snapshot.pickle.gz").write_bytes(b"\x1f\x8bgz")
     import gzip
@@ -384,6 +397,9 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             },
             trace,
         )
+    (report / "device_trace_host.json.gz").write_bytes(
+        (report / "device_trace.json.gz").read_bytes()
+    )
     (report / "python.folded").write_text("main (/x/app.py:1) 3\n")
     python_summary = {"rate": 100, "samples": 3, "seconds": 0.03, "groups": [
         {"name": "generations", "samples": 3, "seconds": 0.03, "by_area": {"torch": 0.03},
@@ -398,6 +414,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         "memory/2026-11/day-22/gpu_snapshot.pickle.gz",
         "memory/2026-11/day-22/python.folded",
         "memory/2026-11/day-22/device_trace.json.gz",
+        "memory/2026-11/day-22/device_trace_host.json.gz",
         "memory/2026-11/day-22/python_summary.json",
         "memory/2026-11/not-a-daily-group/report.html",
     ]
@@ -421,8 +438,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     assert refresh.refresh(path)
     # Only the linked report is fetched, the stale copy is gone
     assert downloads[1]["allow_patterns"] == [
-        f"memory/2026-11/day-22/{name}"
-        for name in (*refresh.MEMORY_FILES, "device_trace.json.gz")
+        f"memory/2026-11/day-22/{name}" for name in refresh.MEMORY_FILES
     ]
     assert (path.parent / "memory/day-22/report.json").is_file()  # rendered here
     assert not stale.exists()
@@ -479,6 +495,16 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             and payload.startswith(b"\x1f\x8b")
         )
         assert cors["Access-Control-Allow-Origin"] == "https://profiler.firefox.com"
+        for name in ("device_trace.json.gz", "device_trace_host.json.gz"):
+            route = f"/benchmarks/memory/day-22/{name}"
+            viewer_url = quote(
+                "https://transformers-ci.huggingface.cool" + route, safe=""
+            )
+            assert "/from-url/" + viewer_url + "/marker-table/" in time_html
+            status, payload, kind, cors = page.memory_file(route)
+            assert status == 200 and kind == "application/gzip"
+            assert payload == (report / name).read_bytes()
+            assert cors["Access-Control-Allow-Origin"] == "https://profiler.firefox.com"
         status, daily_html = page.render("/benchmarks/main", {})
         assert 'href="/benchmarks/memory/day-22/time.html"' in daily_html
         assert ">Time report</a>" in daily_html
