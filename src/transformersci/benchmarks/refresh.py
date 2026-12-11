@@ -29,6 +29,9 @@ MEMORY_FILES = (
     "report.html",
     "host-flamegraph.html",
     "kernel-timeline.html",
+    "device_trace.json.gz",
+    "device_trace_host.json.gz",
+    "host.firefox.json.gz",
     "profile.json",
     "gpu_summary.json",
     "host_summary.json",
@@ -108,19 +111,13 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
 def copy_memory_reports(dataset, revision, memory, dest, files):
     """The linked reports into dest/<group>/ (before the snapshot that links them
     is written), then every other group out."""
-    from huggingface_hub import hf_hub_url, snapshot_download
+    from huggingface_hub import snapshot_download
 
     from tperf.common.firefox_profile import FILENAME
     from tperf.memory.kernel_timeline import write_timeline
 
     if memory:
         wanted = [f"{d}/{name}" for d in memory.values() for name in MEMORY_FILES]
-        wanted.extend(
-            f"{d}/device_trace.json.gz"
-            for d in memory.values()
-            if f"{d}/device_trace.json.gz" in files
-            and f"{d}/kernel-timeline.html" not in files
-        )
         root = Path(
             snapshot_download(
                 dataset,
@@ -148,12 +145,7 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                         shutil.copyfile(source, temp)
                     temp.replace(destination)
             profile_links = {
-                key: hf_hub_url(
-                    dataset,
-                    f"{directory}/{name}",
-                    repo_type="dataset",
-                    revision=revision,
-                )
+                key: capture_url(target, name)
                 for key, name in (
                     ("firefox_profile", FILENAME),
                     ("device_trace", "device_trace.json.gz"),
@@ -215,10 +207,14 @@ def legacy_firefox_profile(source, target):
         [folded, summary],
         lambda out: write_profile(folded, out, rate),
     )
+    return capture_url(target, FILENAME)
+
+
+def capture_url(target, name):
     base = os.environ.get(
         "TCI_BENCHMARK_PUBLIC_URL", "https://transformers-ci.huggingface.cool"
     ).rstrip("/")
-    return f"{base}/benchmarks/memory/{target.name}/{FILENAME}"
+    return f"{base}/benchmarks/memory/{target.name}/{name}"
 
 
 def render_memory_report(target, profile_links=None):
