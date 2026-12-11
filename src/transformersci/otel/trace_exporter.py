@@ -72,7 +72,9 @@ from urllib.request import Request, urlopen
 
 from transformersci.otel import my_stuff
 from transformersci.otel import dashboard_auth
+from transformersci.otel import agent_work
 from transformersci.otel import mic_jobs
+from transformersci.otel import model_importance
 from transformersci.otel import (
     slack_accounts,
     slack_bot,
@@ -8830,6 +8832,8 @@ class MetricsHandler(BaseHTTPRequestHandler):
             return
         if mic_jobs.handle(self, "POST"):
             return
+        if agent_work.handle(self, "POST"):
+            return
         if benchmark_bisect.handle(self, "POST"):
             return
         path = urlparse(self.path).path
@@ -10921,7 +10925,19 @@ class MetricsHandler(BaseHTTPRequestHandler):
             # Claims change by the second (someone just clicked New issue), so
             # they are joined per request, never cached with the rows.
             live = json.dumps(claims.store().snapshot(), separators=(",", ":"))
-            payload = payload[:-1] + b',"claims":' + live.encode() + b"}"
+            # Importance is rebuilt in the background once a day: joined per
+            # request too, so a fresh ranking shows without waiting on the rows TTL.
+            ranking = json.dumps(
+                model_importance.current(_github_api_get), separators=(",", ":")
+            )
+            payload = (
+                payload[:-1]
+                + b',"claims":'
+                + live.encode()
+                + b',"importance":'
+                + ranking.encode()
+                + b"}"
+            )
         self._send(200, JSON_CONTENT_TYPE, payload, cache_control="no-store")
 
     def _serve_pr_ci_view(self, params: dict[str, list[str]]) -> None:
