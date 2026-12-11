@@ -151,6 +151,11 @@
     const who = `<a href="https://github.com/${encodeURIComponent(claim.login)}" target="_blank" rel="noopener noreferrer">@${esc(claim.login)}</a>`;
     const issue = claim.url ? `<a href="${esc(claim.url)}" target="_blank" rel="noopener noreferrer">#${claim.number}</a>` : '';
     if (state === 'drafting') return `${who} <span class="drafting">is drafting…</span>`;
+    // The nightly integration-failure triage handed the test to Serge.
+    if (state === 'on-it' && claim.via === 'serge') {
+      const link = claim.work_url ? `<a href="${esc(claim.work_url)}" target="_blank" rel="noopener noreferrer">${claim.number ? `PR #${claim.number}` : 'task'}</a>` : 'nightly';
+      return `<span class="serge-on" title="Picked by the nightly integration-failure triage">Serge</span> is on it · ${link}`;
+    }
     if (state === 'open') return `${issue} <span class="open">open</span> · <span class="sub">nobody on it</span>`;
     const giveUp = mineOnIt(row) && signedIn
       ? ` <button type="button" class="act" data-giveup="${index}" title="Stop working on this test: it is free for others again${issue ? ' (the issue stays open)' : ''}">Give up</button>` : '';
@@ -165,6 +170,7 @@
   function newIssueBlocked(row) {
     const claim = claims[row.nodeid], state = claimState(row);
     if (state === 'on-it' && claim.login === me) return 'You are on it: Give up (Picked up by) frees it';
+    if (state === 'on-it' && claim.via === 'serge') return 'Serge is on it (nightly integration-failure triage)';
     if (state === 'on-it') return claim.number ? `@${claim.login} is on it in #${claim.number}` : `@${claim.login} is on it with a coding agent`;
     if (state === 'drafting' && claim.login !== me) return `@${claim.login} is drafting an issue for this test`;
     return '';

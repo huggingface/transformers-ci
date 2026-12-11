@@ -90,6 +90,7 @@ from .github_api import (
     match_pr,
     update_issue_body,
 )
+from . import dashboard_source
 from . import pr_evidence
 from .relore_claims import superseded_by_human_reason
 from . import prometheus_api
@@ -5201,6 +5202,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="seconds to wait for Serge to accept the task",
     )
     p.add_argument(
+        "--source",
+        choices=("dashboard", "dataset"),
+        default=os.environ.get("ITF_SOURCE", "dashboard"),
+        help="where the candidate failures come from: 'dashboard' (default) reads "
+        "the Fix failures page (sticky, unclaimed, GPU-job integration tests, in "
+        "model importance order) and marks the tests it dispatches there as "
+        "Serge's; 'dataset' is the old per-day intersection of the CI dataset, "
+        "kept only as a rollback",
+    )
+    p.add_argument(
+        "--dashboard-url",
+        default=os.environ.get("ITF_GRAFANA_URL")
+        or "https://transformers-ci.huggingface.cool",
+        help="the transformers-ci dashboard serving /project-health/rows",
+    )
+    p.add_argument(
         "--max-groups",
         type=int,
         default=int(os.environ.get("ITF_MAX_GROUPS", "20")),
@@ -5210,10 +5227,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--shuffle-groups",
         dest="shuffle_groups",
         action="store_true",
-        default=os.environ.get("ITF_SHUFFLE_GROUPS", "1") not in ("", "0", "false"),
+        default=(
+            None
+            if os.environ.get("ITF_SHUFFLE_GROUPS") is None
+            else os.environ["ITF_SHUFFLE_GROUPS"] not in ("", "0", "false")
+        ),
         help="when --max-groups caps the list, dispatch a RANDOM sample instead of "
-        "the top-N, so different failures are attempted each run (default on; "
-        "set ITF_SHUFFLE_GROUPS=0 to keep top-N by priority)",
+        "the top-N, so different failures are attempted each run (default: off "
+        "with --source dashboard, whose order is the page's model importance; on "
+        "with --source dataset; ITF_SHUFFLE_GROUPS overrides)",
     )
     p.add_argument(
         "--no-shuffle-groups",
@@ -5408,8 +5430,72 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def sync_serge_entries(
+    page: dict, pulls: list[dict], serge_url: str, token: str
+) -> None:
+    """Before dispatching: Serge keeps a Fix failures entry while an open fix PR
+    covers the test (pointing at that PR), and gives up the rest."""
+    open_prs = [
+        (pr, pr_target_tests(pr))
+        for pr in pulls
+        if pr.get("state") == "open" and is_itf_pr(pr)
+    ]
+    drop, update = dashboard_source.sync_plan(page, open_prs, now=time.time())
+    for number, (url, tests) in sorted(update.items()):
+        dashboard_source.mark(serge_url, token, "start", tests, url=url, number=number)
+    if drop:
+        freed = dashboard_source.mark(serge_url, token, "stop", drop)
+        print(
+            f"      Fix failures: Serge gave up {len(freed)} test(s) with no open "
+            "fix PR",
+            flush=True,
+        )
+    if update:
+        print(
+            "      Fix failures: linked "
+            + ", ".join(f"#{n}" for n in sorted(update))
+            + " to Serge's entries",
+            flush=True,
+        )
+
+
+def mark_dispatched(
+    targets: list[dict],
+    job_ids: dict[str, str],
+    existing_prs: dict[str, int | None],
+    repo: str,
+    serge_url: str,
+    token: str,
+) -> None:
+    """After dispatching: each accepted group's tests show "Serge is on it" on
+    Fix failures, linked to its open PR, else to its serge task."""
+    marked = 0
+    for target in targets:
+        fingerprint = target_fingerprint(target)
+        job_id = job_ids.get(fingerprint)
+        if not job_id:
+            continue
+        tests = sorted({f["test"] for f in target.get("failures") or []})
+        number = existing_prs.get(fingerprint)
+        url = (
+            f"https://github.com/{repo}/pull/{number}"
+            if number
+            else f"{serge_url.rstrip('/')}/tasks/{repo}/{job_id}"
+        )
+        marked += len(
+            dashboard_source.mark(
+                serge_url, token, "start", tests, url=url, number=number or None
+            )
+        )
+    if job_ids:
+        print(f"      Fix failures: marked {marked} test(s) as Serge's", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    source = getattr(args, "source", "dataset")
+    if getattr(args, "shuffle_groups", False) is None:
+        args.shuffle_groups = source != "dashboard"
     assignees = args.assignee or _csv_env("ITF_TRIAGE_ASSIGNEES")
     labels = args.label or _csv_env("ITF_TRIAGE_LABELS")
 
@@ -5439,13 +5525,33 @@ def main(argv: list[str] | None = None) -> int:
     window = sorted(daily.keys())
     print(f"      window {window[0]} → {window[-1]}", flush=True)
 
-    print(
-        f"[2/4] Filter to IntegrationTest + >= {args.min_days}/{args.window} days…",
-        flush=True,
-    )
-    per_day = per_day_integration_failures(daily)
-    kept = intersect_across_days(per_day, min_days=args.min_days)
-    print(f"      {len(kept)} persistent integration-test failures", flush=True)
+    page: dict | None = None
+    if source == "dashboard":
+        print(
+            f"[2/4] Reading Fix failures at {args.dashboard_url}: sticky, unclaimed "
+            f"GPU integration tests, >= {args.min_days} failing days, by importance…",
+            flush=True,
+        )
+        try:
+            kept, page = dashboard_source.load_failures(
+                args.dashboard_url, window=args.window, min_days=args.min_days
+            )
+        except Exception as exc:  # noqa: BLE001 — no candidates, no guessing
+            print(f"error: could not read Fix failures: {exc}", file=sys.stderr)
+            return 2
+        held = len(dashboard_source.serge_entries(page))
+        print(
+            f"      {len(kept)} candidate failure(s); Serge holds {held} test(s)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[2/4] Filter to IntegrationTest + >= {args.min_days}/{args.window} days…",
+            flush=True,
+        )
+        per_day = per_day_integration_failures(daily)
+        kept = intersect_across_days(per_day, min_days=args.min_days)
+        print(f"      {len(kept)} persistent integration-test failures", flush=True)
 
     print(
         "[3/4] Cluster with CI bisect attribution + order failure groups…", flush=True
@@ -5479,7 +5585,13 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
     report = cluster_failures(kept, nf_latest, attribution=attribution)
-    targets = pick_targets(report)
+    if page is not None:
+        # The page's Work on a batch: per model, one group per error type +
+        # message key, most important model first, so the cap below spends its
+        # slots on the batches a person would pick on Fix failures.
+        targets = dashboard_source.batch_targets(report)
+    else:
+        targets = pick_targets(report)
     # Serge PRs are this run's ledger, and it has to cover CLOSED ones: a group
     # whose previous attempts were all closed unmerged must not be handed to the
     # agent again (see rejected_attempts_reason). Fetched once here, before the
@@ -5824,6 +5936,9 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
+    if page is not None:
+        sync_serge_entries(page, recent_pulls, args.serge_url, token)
+
     accepted, failed, job_ids, dispatch_errors = dispatch_targets(
         targets,
         repo=args.repo,
@@ -5848,6 +5963,10 @@ def main(argv: list[str] | None = None) -> int:
         + (f"; {failed} failed" if failed else ""),
         flush=True,
     )
+    if page is not None:
+        mark_dispatched(
+            targets, job_ids, existing_prs, args.repo, args.serge_url, token
+        )
     # Refresh the tracking-issue table in place as Serge runs, so it doesn't sit
     # all-"(pending)": PRs link when opened, and Serge's status (polled with the
     # OIDC token) marks no_fix/error groups that open no PR. A run where every

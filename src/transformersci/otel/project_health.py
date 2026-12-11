@@ -17,13 +17,10 @@ since the test last failed.
 
 from __future__ import annotations
 
-import functools
-import json
 import re
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 DAYS_CHOICES = (7, 14, 30)
@@ -362,18 +359,6 @@ def slow_rows(
     return rows
 
 
-@functools.cache
-def model_importance() -> dict[str, Any]:
-    """Fix failures' Importance sort: model -> rank, a committed snapshot of
-    IMPORTANT_MODELS + the Hub's top downloaded and trending models
-    (utils/refresh_model_importance.py). Empty when the file is missing."""
-    try:
-        data = json.loads(Path(__file__).with_name("model_importance.json").read_text())
-    except (OSError, ValueError):
-        return {"generated_at": 0, "top": 0, "models": {}}
-    return data
-
-
 def build_rows(
     query: Query,
     *,
@@ -404,7 +389,6 @@ def build_rows(
         "generated_at": now,
         "first_day": (int(now // DAY) - days + 1) * DAY,
         "rows": rows,
-        "importance": model_importance(),
     }
 
 

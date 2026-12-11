@@ -355,6 +355,9 @@ class Store:
         for nodeid, login, since, via, number, url in workers:
             claim = snapshot.setdefault(nodeid, {})
             claim.update(state="working", login=login, since=since, via=via)
+            if url:
+                # Serge's task or PR link: also kept when there is no issue number.
+                claim["work_url"] = url
             if number is not None:
                 claim.update(number=number, url=url)
         return snapshot
