@@ -28,6 +28,7 @@ DATASET = "hf-internal-testing/transformers-perf"
 MEMORY_FILES = (
     "report.html",
     "host-flamegraph.html",
+    "kernel-timeline.html",
     "profile.json",
     "gpu_summary.json",
     "host_summary.json",
@@ -97,20 +98,29 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
         }
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    copy_memory_reports(dataset, revision, memory, path.parent / "memory")
+    copy_memory_reports(dataset, revision, memory, path.parent / "memory", set(files))
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, allow_nan=False, separators=(",", ":")))
     temp.replace(path)
     return True
 
 
-def copy_memory_reports(dataset, revision, memory, dest):
+def copy_memory_reports(dataset, revision, memory, dest, files):
     """The linked reports into dest/<group>/ (before the snapshot that links them
     is written), then every other group out."""
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import hf_hub_url, snapshot_download
+
+    from tperf.common.firefox_profile import FILENAME
+    from tperf.memory.kernel_timeline import write_timeline
 
     if memory:
         wanted = [f"{d}/{name}" for d in memory.values() for name in MEMORY_FILES]
+        wanted.extend(
+            f"{d}/device_trace.json.gz"
+            for d in memory.values()
+            if f"{d}/device_trace.json.gz" in files
+            and f"{d}/kernel-timeline.html" not in files
+        )
         root = Path(
             snapshot_download(
                 dataset,
@@ -125,17 +135,93 @@ def copy_memory_reports(dataset, revision, memory, dest):
             for name in MEMORY_FILES:
                 source = root / directory / name
                 if source.is_file():
+                    destination = target / name
+                    if destination.is_file() and source.samefile(destination):
+                        continue
                     temp = target / (name + ".tmp")
-                    shutil.copyfile(source, temp)
-                    temp.replace(target / name)
-            render_memory_report(target)
+                    temp.unlink(missing_ok=True)
+                    # The Hub cache and reports share a volume in production. Link
+                    # the immutable blob itself, not the snapshot's relative symlink.
+                    try:
+                        os.link(source.resolve(), temp)
+                    except OSError:
+                        shutil.copyfile(source, temp)
+                    temp.replace(destination)
+            profile_links = {
+                key: hf_hub_url(
+                    dataset,
+                    f"{directory}/{name}",
+                    repo_type="dataset",
+                    revision=revision,
+                )
+                for key, name in (
+                    ("firefox_profile", FILENAME),
+                    ("device_trace", "device_trace.json.gz"),
+                    ("device_trace_host", "device_trace_host.json.gz"),
+                )
+                if f"{directory}/{name}" in files
+            }
+            if (
+                "firefox_profile" not in profile_links
+                and f"{directory}/python.folded" in files
+            ):
+                local = legacy_firefox_profile(root / directory, target)
+                if local:
+                    profile_links["firefox_profile"] = local
+            if f"{directory}/kernel-timeline.html" in files:
+                profile_links["kernel_timeline"] = "kernel-timeline.html"
+            elif "device_trace" in profile_links:
+                trace = root / directory / "device_trace.json.gz"
+                cached_artifact(
+                    target / "kernel-timeline.html",
+                    [trace],
+                    lambda out: write_timeline(trace, out),
+                )
+                profile_links["kernel_timeline"] = "kernel-timeline.html"
+            render_memory_report(target, profile_links)
     if dest.is_dir():
         for old in dest.iterdir():
             if old.name not in memory:
                 shutil.rmtree(old, ignore_errors=True)
 
 
-def render_memory_report(target):
+def cached_artifact(output, inputs, write):
+    # Hub snapshots link to immutable blobs. Include size/mtime for ordinary local snapshots.
+    signature = json.dumps(
+        [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in inputs]
+    )
+    stamp = output.with_suffix(output.suffix + ".inputs")
+    if output.is_file() and stamp.is_file() and stamp.read_text() == signature:
+        return
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    write(temporary)
+    temporary.replace(output)
+    stamp.write_text(signature)
+
+
+def legacy_firefox_profile(source, target):
+    """Older Hub runs only have the folded stacks. Cache their compact export by its two input files."""
+    from tperf.common.firefox_profile import FILENAME, write_profile
+
+    folded = source / "python.folded"
+    summary = source / "python_summary.json"
+    if not folded.is_file() or not summary.is_file():
+        return None
+    rate = json.loads(summary.read_text()).get("rate")
+    if not rate:
+        return None
+    cached_artifact(
+        target / FILENAME,
+        [folded, summary],
+        lambda out: write_profile(folded, out, rate),
+    )
+    base = os.environ.get(
+        "TCI_BENCHMARK_PUBLIC_URL", "https://transformers-ci.huggingface.cool"
+    ).rstrip("/")
+    return f"{base}/benchmarks/memory/{target.name}/{FILENAME}"
+
+
+def render_memory_report(target, profile_links=None):
     """report.json ({title, css, body}) for the exporter to put inside the site's
     page, rendered by the pinned transformers-perf from the published summaries:
     no script, every value escaped; and time.json, the time report, the same way,
@@ -165,12 +251,15 @@ def render_memory_report(target):
     except ImportError:
         render_time_fragment = None
     time_json = target / "time.json"
-    if python is not None and render_time_fragment is not None:
+    if (
+        python is not None or profile.get("device")
+    ) and render_time_fragment is not None:
         # a serve run (tperf.serve.report) has no memory pass to link back to
         serve = profile.get("kind") == "serve"
         time_links = {} if serve else {"memory": "report.html"}
         if "python_stacks" in links:
             time_links["python_stacks"] = links["python_stacks"]
+        time_links.update(profile_links or {})
         temp = target / "time.json.tmp"
         temp.write_text(json.dumps(render_time_fragment(profile, python, time_links)))
         temp.replace(time_json)

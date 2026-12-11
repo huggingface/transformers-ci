@@ -24,7 +24,7 @@ CSS = (
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 Inter,Helvetica,Arial,sans-serif}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .tci-site-header{background:var(--panel);border-bottom:1px solid var(--line);min-height:48px;padding:7px 28px;display:flex;align-items:center}
-.tci-site-header .tci-nav{flex-wrap:wrap;white-space:normal}
+.tci-site-header .tci-nav{max-width:100%;flex-wrap:wrap;white-space:normal}
 main{width:100%;margin:0;padding:12px 24px 32px}h1{font-size:20px;font-weight:500;line-height:28px;margin:8px 0 2px}h2{font-size:16px;font-weight:600;margin:0}h3{font-size:14px;font-weight:500;margin:0}p{margin:4px 0}.muted,small{color:var(--muted)}
 button,select,input{font:inherit;color:var(--fg);background:var(--bg);border:1px solid rgba(128,128,128,.4);border-radius:2px;padding:5px 8px;min-height:32px;max-width:100%}button{cursor:pointer;background:var(--panel)}button:hover{background:var(--hover)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:6px 8px}th{color:var(--muted);font-weight:600}tbody tr:hover{background:var(--hover)}.scroll{overflow-x:auto}
