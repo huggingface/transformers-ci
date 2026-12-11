@@ -560,3 +560,13 @@ def test_message_key_buckets_failures_that_fail_the_same_way() -> None:
     assert key("No module named 'flash_attn'") != key("No module named 'kernels'")
     assert key("\x1b[96mThis is step 2/3\x1b[0m") == "This is step …/…"
     assert key("") == ""
+
+
+def test_rows_carry_the_model_importance_snapshot() -> None:
+    body = project_health.build_rows(lambda expr: [], now=NOW, days=7)
+    importance = body["importance"]
+    assert importance["top"] == 25
+    ranks = [info["rank"] for info in importance["models"].values()]
+    assert ranks == list(range(1, len(ranks) + 1))
+    assert importance["models"]["bert"]["important"] is True
+    assert "auto" not in importance["models"]

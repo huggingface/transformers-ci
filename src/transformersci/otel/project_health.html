@@ -96,6 +96,8 @@ tr.grp .caret{display:inline-block;width:12px;color:var(--muted)}
 .fix{font-size:12px;white-space:normal;min-width:80px;max-width:140px}.fix .ok{color:var(--green)}.fix .open{color:var(--blue,#6ab0ff)}
 td.days .num{display:block;font-size:12px}.claim .drafting{color:var(--muted);font-style:italic}
 .tog[hidden]{display:none}
+.top{color:var(--amber)!important;font-weight:600}.star{margin-right:3px}
+tr.grp.is-top td{box-shadow:inset 3px 0 0 var(--amber)}
 .why{margin-left:5px;width:16px;height:16px;padding:0;border:1px solid var(--line);border-radius:50%;background:transparent;color:var(--muted);font:600 10px/14px Inter,system-ui,sans-serif;cursor:pointer;vertical-align:1px}
 .why:hover,.why:focus-visible{color:var(--fg);border-color:var(--sel)}
 .modal{position:fixed;inset:0;z-index:30;display:none;background:rgba(0,0,0,.55)}
@@ -124,7 +126,7 @@ background:var(--panel);border:1px solid var(--line);border-radius:6px;box-shado
     <label class="tog" id="mine-toggle" hidden title="Tests you picked up"><input type="checkbox" id="mine-only">My stuff</label>
     <span class="ctl"><span class="lbl">Days</span><span class="seg" id="days"><button data-v="7">7</button><button data-v="14">14</button><button data-v="30">30</button></span></span>
     <span class="ctl"><span class="lbl">Group by</span><span class="seg" id="group"><button data-v="none">None</button><button data-v="model" aria-pressed="true">Model</button><button data-v="test">Test</button><button data-v="function">Function</button><button data-v="test_model">Test + Model</button><button data-v="error">Error</button></span></span>
-    <span class="ctl"><span class="lbl">Sort</span><span class="seg" id="sort"><button data-v="fails" aria-pressed="true" title="Most failing runs first">Failures</button><button data-v="alpha" title="Alphabetical by name">A–Z</button></span></span>
+    <span class="ctl"><span class="lbl">Sort</span><span class="seg" id="sort"><button data-v="importance" aria-pressed="true" title="Most important models first: IMPORTANT_MODELS plus the Hub's most downloaded and trending models. ★ = top 25">Importance</button><button data-v="fails" title="Most failing runs first">Failures</button><button data-v="alpha" title="Alphabetical by name">A–Z</button></span></span>
     <button type="button" class="fold" id="fold" hidden></button>
     <input class="search" id="q" type="search" placeholder="Search model, test or job" aria-label="Search">
   </div>

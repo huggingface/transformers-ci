@@ -11,9 +11,11 @@
   const params = new URLSearchParams(location.search);
   const state = {
     days: [7, 14, 30].includes(Number(params.get('days'))) ? Number(params.get('days')) : 14,
-    cat: 'all', runner: 'all', sticky: true, q: '', group: 'model', sort: 'fails', unclaimed: true, mine: false, fix: false,
+    cat: 'all', runner: 'all', sticky: true, q: '', group: 'model', sort: 'importance', unclaimed: true, mine: false, fix: false,
   };
   let rows = [], generatedAt = 0, claims = {}, me = '', fixIndexAt = 0;
+  // Model importance (model_importance.json): rank 1 is the most important.
+  let importance = {top: 0, models: {}};
   // Every action drafts with the LLM, which costs money: signed out (or not
   // known yet), the buttons are locked and go to the dashboard's GitHub
   // sign-in, as on the Test page. Grafana's own sign-in (top right) is a
@@ -89,7 +91,27 @@
   const longer = (a, b) => a.category === 'slow' && b.category === 'slow' ? b.seconds - a.seconds : 0;
   const byFails = (a, b) => longer(a, b) || b.fails - a.fails || b.bad_days - a.bad_days || b.last_seen - a.last_seen || byName(a, b);
   const minutes = value => `${(value / 60).toFixed(1)} min`;
-  const sortRows = list => [...list].sort(state.sort === 'alpha' ? byName : byFails);
+  // Importance: IMPORTANT_MODELS plus the Hub's most downloaded and trending
+  // models, ranked by utils/refresh_model_importance.py. Unranked models last.
+  const rankOf = model => importance.models[model]?.rank ?? Infinity;
+  const isTop = model => rankOf(model) <= importance.top;
+  const byImportance = (a, b) => (rankOf(a.model) - rankOf(b.model) || 0) || byFails(a, b);
+  const SORTS = {importance: byImportance, fails: byFails, alpha: byName};
+  const sortRows = list => [...list].sort(SORTS[state.sort]);
+  function importanceTitle(model) {
+    const info = importance.models[model];
+    if (!info) return '';
+    const why = [info.important && 'in IMPORTANT_MODELS', info.downloads && `Hub downloads #${info.downloads}`,
+      info.trending && `Hub trending #${info.trending}`].filter(Boolean).join(', ');
+    return `Importance #${info.rank}${why ? `: ${why}` : ''}`;
+  }
+  const STAR = '<span class="star" aria-hidden="true">★</span>';
+  function modelHtml(model) {
+    const title = importanceTitle(model);
+    return isTop(model)
+      ? `<b class="top" title="${esc(title)} (top ${importance.top})">${STAR}${esc(model)}</b>`
+      : `<b${title ? ` title="${esc(title)}"` : ''}>${esc(model)}</b>`;
+  }
   const openGroups = new Set();
   let groupsSeen = '', groupNames = [];
 
@@ -175,7 +197,7 @@
       ? `${dayLabel(rowsFirstDay + i * DAY)}: ${row.durations[i] == null ? 'not among the slowest' : minutes(row.durations[i])}`
       : `${dayLabel(rowsFirstDay + i * DAY)}: ${count} failing run${count === 1 ? '' : 's'}`;
     return `<tr>
-      <td class="test"><div class="tags"><span class="badge k-${row.category}">${row.category.toUpperCase()}</span><span class="rn">${row.runner}</span>${row.sticky ? '<span class="sticky">sticky</span>' : ''}<b>${esc(row.model)}</b><span class="job">${esc(row.job)}</span></div>
+      <td class="test"><div class="tags"><span class="badge k-${row.category}">${row.category.toUpperCase()}</span><span class="rn">${row.runner}</span>${row.sticky ? '<span class="sticky">sticky</span>' : ''}${modelHtml(row.model)}<span class="job">${esc(row.job)}</span></div>
         <div class="nodeid">${esc(row.test)}</div></td>
       <td class="sig${slow ? ' slow' : ''}"><span class="sigtext" title="${esc(row.signal)}">${esc(row.signal)}</span><button type="button" class="why" data-why="${index}" aria-label="${slow ? 'Timings' : 'Traceback'} for ${esc(row.test)}" title="${slow ? 'Show the timings' : 'Show the traceback'}">?</button></td>
       <td class="days"><span class="num">${fails}</span><span class="strip">${row.days.map((count, i) =>
@@ -199,9 +221,12 @@
     const fails = members => members.reduce((sum, [row]) => sum + row.fails, 0);
     const slowest = members => members.every(([row]) => row.category === 'slow') ? Math.max(...members.map(([row]) => row.seconds)) : null;
     const longest = (a, b) => slowest(a) != null && slowest(b) != null ? slowest(b) - slowest(a) : 0;
-    const ordered = [...groups].sort(state.sort === 'alpha'
-      ? (a, b) => a[0].localeCompare(b[0])
-      : (a, b) => longest(a[1], b[1]) || fails(b[1]) - fails(a[1]) || b[1].length - a[1].length || a[0].localeCompare(b[0]));
+    const byGroupFails = (a, b) => longest(a[1], b[1]) || fails(b[1]) - fails(a[1]) || b[1].length - a[1].length || a[0].localeCompare(b[0]);
+    // A group is as important as its most important model.
+    const best = members => Math.min(...members.map(([row]) => rankOf(row.model)));
+    const ordered = [...groups].sort(state.sort === 'alpha' ? (a, b) => a[0].localeCompare(b[0])
+      : state.sort === 'importance' ? (a, b) => (best(a[1]) - best(b[1]) || 0) || byGroupFails(a, b)
+      : byGroupFails);
     // A new grouping starts with every group collapsed; after that the
     // viewer's own choices stick.
     const seen = `${state.group}|${state.days}`;
@@ -221,7 +246,9 @@
       const summary = state.group === 'error' ? '' : ` · ${[...errors].sort((a, b) => b[1] - a[1]).slice(0, 3)
         .map(([error, count]) => `${count}× ${esc(error)}`).join(', ')}${errors.size > 3 ? ', …' : ''}`;
       const sticky = members.filter(([row]) => row.sticky).length;
-      return `<tr class="grp" data-group="${esc(name)}" aria-expanded="${open}"><td colspan="7"><span class="caret">${open ? '▾' : '▸'}</span>${esc(name)}
+      const top = state.group === 'model' && isTop(name);
+      const label = top ? `<span class="top" title="${esc(importanceTitle(name))} (top ${importance.top})">${STAR}${esc(name)}</span>` : esc(name);
+      return `<tr class="grp${top ? ' is-top' : ''}" data-group="${esc(name)}" aria-expanded="${open}"><td colspan="7"><span class="caret">${open ? '▾' : '▸'}</span>${label}
         <span class="meta"> — ${members.length} test${members.length === 1 ? '' : 's'}, ${fails(members)} failing run${fails(members) === 1 ? '' : 's'}${sticky ? `, ${sticky} sticky` : ''}${summary}</span></td></tr>`
         + (open ? packetHtml(name, wide.get(name) || []) + members.map(([row, index]) => rowHtml(row, index)).join('') : '');
     }).join('');
@@ -327,6 +354,7 @@
     try {
       const data = await getJson('/project-health/rows');
       rows = data.rows; generatedAt = data.generated_at; rowsFirstDay = data.first_day;
+      importance = data.importance?.models ? data.importance : {top: 0, models: {}};
       fixIndexAt = data.fix_index_at || 0;
       // Right after an update the fix index is still building: look again soon.
       if (!fixIndexAt) setTimeout(() => loadRows(true), 10000);
