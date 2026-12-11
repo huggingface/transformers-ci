@@ -193,7 +193,7 @@ def select(name, label, choices, selected):
 
 MEMORY_PATH = re.compile(
     r"/benchmarks/memory/([A-Za-z0-9][A-Za-z0-9._-]*)/"
-    r"(report\.html|time\.html|host-flamegraph\.html|memory-viz\.html|gpu_snapshot\.pickle|python\.folded)"
+    r"(report\.html|time\.html|host-flamegraph\.html|kernel-timeline\.html|memory-viz\.html|gpu_snapshot\.pickle|python\.folded|host\.firefox\.json\.gz)"
 )
 # Pages that run scripts (memray's flamegraph, PyTorch's memory viewer) get an
 # opaque origin: their scripts cannot reach the dashboard's cookies or storage
@@ -270,6 +270,16 @@ def memory_file(path, theme="dark"):
                 (root / "gpu_snapshot.pickle.gz").read_bytes(),
                 "application/octet-stream",
                 {"Content-Encoding": "gzip", "Access-Control-Allow-Origin": "*"},
+            )
+        if name == "host.firefox.json.gz":
+            return (
+                200,
+                (root / name).read_bytes(),
+                "application/gzip",
+                {
+                    "Access-Control-Allow-Origin": "https://profiler.firefox.com",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
         if name == "python.folded":
             # py-spy's folded stacks, for speedscope.app or flamegraph.pl: plain text

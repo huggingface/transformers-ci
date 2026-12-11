@@ -365,6 +365,25 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         json.dumps({"model_id": "org/model<script>", "marks": []})
     )
     (report / "gpu_snapshot.pickle.gz").write_bytes(b"\x1f\x8bgz")
+    import gzip
+
+    with gzip.open(report / "device_trace.json.gz", "wt") as trace:
+        json.dump(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "ts": 100,
+                        "dur": 4,
+                        "pid": 0,
+                        "tid": 7,
+                        "name": "gemm",
+                    }
+                ]
+            },
+            trace,
+        )
     (report / "python.folded").write_text("main (/x/app.py:1) 3\n")
     python_summary = {"rate": 100, "samples": 3, "seconds": 0.03, "groups": [
         {"name": "generations", "samples": 3, "seconds": 0.03, "by_area": {"torch": 0.03},
@@ -378,6 +397,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         "memory/2026-11/day-22/profile.json",
         "memory/2026-11/day-22/gpu_snapshot.pickle.gz",
         "memory/2026-11/day-22/python.folded",
+        "memory/2026-11/day-22/device_trace.json.gz",
         "memory/2026-11/day-22/python_summary.json",
         "memory/2026-11/not-a-daily-group/report.html",
     ]
@@ -401,7 +421,8 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     assert refresh.refresh(path)
     # Only the linked report is fetched, the stale copy is gone
     assert downloads[1]["allow_patterns"] == [
-        f"memory/2026-11/day-22/{name}" for name in refresh.MEMORY_FILES
+        f"memory/2026-11/day-22/{name}"
+        for name in (*refresh.MEMORY_FILES, "device_trace.json.gz")
     ]
     assert (path.parent / "memory/day-22/report.json").is_file()  # rendered here
     assert not stale.exists()
@@ -435,17 +456,29 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         )
         time_html = body.decode().replace("'", '"')
         assert status == 200 and headers == {} and "<script" not in time_html
-        assert "Python time" in time_html and "app.py:1 main&lt;b&gt;" in time_html
+        assert (
+            "Sampled host time" in time_html and "app.py:1 main&lt;b&gt;" in time_html
+        )
         assert 'href="python.folded"' in time_html and 'href="report.html"' in time_html
         from urllib.parse import quote
 
-        stack_url = hub.hf_hub_url(
-            refresh.DATASET,
-            "memory/2026-11/day-22/python.folded",
-            repo_type="dataset",
-            revision="rev",
+        assert 'src="kernel-timeline.html"' in time_html
+        status, timeline, kind, headers = page.memory_file(
+            "/benchmarks/memory/day-22/kernel-timeline.html"
         )
-        assert "#profileURL=" + quote(stack_url, safe="") in time_html
+        assert status == 200 and b"GPU 0" in timeline and b"gemm" in timeline
+        assert headers["Content-Security-Policy"].startswith("sandbox")
+        stack_url = "https://transformers-ci.huggingface.cool/benchmarks/memory/day-22/host.firefox.json.gz"
+        assert "/from-url/" + quote(stack_url, safe="") + "/flame-graph/" in time_html
+        status, payload, kind, cors = page.memory_file(
+            "/benchmarks/memory/day-22/host.firefox.json.gz"
+        )
+        assert (
+            status == 200
+            and kind == "application/gzip"
+            and payload.startswith(b"\x1f\x8b")
+        )
+        assert cors["Access-Control-Allow-Origin"] == "https://profiler.firefox.com"
         status, daily_html = page.render("/benchmarks/main", {})
         assert 'href="/benchmarks/memory/day-22/time.html"' in daily_html
         assert ">Time report</a>" in daily_html
