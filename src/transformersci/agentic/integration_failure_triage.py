@@ -3225,46 +3225,11 @@ def _plural(n: int, noun: str) -> str:
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
 
-_EVIDENCE_LINK_CAP = 3
-
-
 def _test_label(node_id: str) -> str:
     """Shortest name that still identifies a test in a table cell: the node-id's
     last segment (``…::TestClass::test_x`` -> ``test_x``). Full node-ids are far
     too long to sit inline, and the model/class is already in the row."""
     return node_id.rsplit("::", 1)[-1] or node_id
-
-
-def _evidence_cell(target: dict, grafana_url: str) -> str:
-    """Dashboard deep-links to the failing tests of one group, for a table cell.
-
-    Groups that end without a PR — an environment classification, a deferred OOM,
-    a failed task — are exactly the ones a human has to pick up, and the issue
-    used to name the tests without linking them, leaving the reader to search the
-    dashboard by hand. Each link resolves its own newest failure for that node-id
-    (no trace-id needed), so it still works days later.
-
-    ``—`` when Grafana is unconfigured or no node-id yields a URL, which keeps
-    the column harmless in environments that have no dashboard."""
-    if not grafana_url:
-        return "—"
-    links: list[str] = []
-    seen: set[str] = set()
-    for failure in target.get("failures") or []:
-        node_id = (failure.get("test") or "").strip()
-        if not node_id or node_id in seen:
-            continue
-        seen.add(node_id)
-        url = pr_evidence.grafana_test_url(grafana_url, node_id)
-        if url:
-            links.append(f"[{_test_label(node_id)}]({url})")
-    if not links:
-        return "—"
-    shown = links[:_EVIDENCE_LINK_CAP]
-    hidden = len(links) - len(shown)
-    if hidden > 0:
-        shown.append(f"+{hidden} more")
-    return " · ".join(shown)
 
 
 def _first_test_url(target: dict, grafana_url: str) -> str:
@@ -3318,50 +3283,35 @@ def _oom_sentence(oom: list[dict], grafana_url: str = "") -> str:
     )
 
 
+_DEFERRED_CAP = 12
+
+
 def _render_deferred_section(
     deferred: list[dict] | None, grafana_url: str = ""
 ) -> list[str]:
-    """Groups held back from dispatch because no minimal source patch can fix
-    them (see :func:`env_only_reason`) — surfaced for a human rather than silently
-    dropped. Empty when there are none. OOM groups collapse to one line (see
-    :func:`_split_oom`); anything else keeps its table row.
+    """One line for the groups held back from dispatch because no minimal source
+    patch can fix them (see :func:`env_only_reason`): who, how many tests, why.
+    OOM first (see :func:`_split_oom`). Empty when there are none.
 
-    NB the header deliberately does not contain a ``PR`` column, so
-    :func:`_carry_forward_rows` (which keys off ``| PR |``) never mistakes these
-    rows for dispatched ones on a later same-day run."""
+    NB no table here: :func:`_carry_forward_rows` keys off the dispatched
+    table's header, and a line can never be mistaken for one of its rows."""
     if not deferred:
         return []
     oom, other = _split_oom(deferred)
-    lines = [
-        "",
-        "## Not dispatched — environment / dependency",
-        "",
-        "These groups were triaged but NOT handed to Serge: their failure mode is a "
-        "property of the runner or the environment, so no minimal source patch can fix "
-        "them. They need a human (runner capacity, a dependency pin).",
-    ]
-    if oom:
-        lines += ["", _oom_sentence(oom, grafana_url)]
-    if other:
-        lines += [
-            "",
-            "| Model | Error | Occurrences | Why not dispatched | Failing tests |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-        for target in other:
-            model_cell = f"`{target['model']}`" if target.get("model") else "—"
-            summary = signature_summary(target["failures"])
-            mode = target.get("failure_mode") or "mixed"
-            error_cell = f"{mode} — {summary}" if summary else mode
-            cells = [
-                model_cell,
-                error_cell,
-                str(len(target["failures"])),
-                target.get("defer_reason") or "not fixable by a patch",
-                _evidence_cell(target, grafana_url),
-            ]
-            lines.append("| " + " | ".join(_md_cell(c) for c in cells) + " |")
-    return lines
+    items = []
+    for target in oom + other:
+        why = (
+            "out of device memory, needs runner capacity"
+            if target in oom
+            else _short_text(target.get("defer_reason") or "not fixable by a patch")
+        )
+        items.append(
+            f"{_linked_label(target, grafana_url)} "
+            f"({_plural(len(target['failures']), 'test')}): {why}"
+        )
+    hidden = len(items) - _DEFERRED_CAP
+    shown = items[:_DEFERRED_CAP] + ([f"… and {hidden} more"] if hidden > 0 else [])
+    return ["", "**Not dispatched, needs a human:** " + "; ".join(shown) + "."]
 
 
 _LABEL_MODEL_LIMIT = 3
@@ -3395,21 +3345,6 @@ def group_label(target: dict) -> str:
     if cluster.get("bad_commit"):
         return f"{shown} (regressed by commit {cluster['bad_commit'][:8]})"
     return shown
-
-
-def _reason_cell(distilled: dict) -> str:
-    """The Reason cell, with a link to any unverified branch Serge kept.
-
-    A branch here means the GPU gate never judged the patch, so the work exists
-    but nothing references it. The link is the whole point of rendering it: a
-    reader who cannot reach the branch cannot re-run verification on it or
-    decide to delete it."""
-    reason = distilled.get("reason") or "—"
-    branch = distilled.get("branch")
-    if not branch:
-        return reason
-    link = f"[`{branch}`]({_GH}/tree/{branch})"
-    return f"{reason} — unverified patch kept on {link}"
 
 
 _VERIFY_WORKFLOW = "serge-verify-caller.yml"
@@ -3482,68 +3417,6 @@ def _unverified_branch_blocks(
         "completes after Serge stops waiting, and reading its artifact is free "
         "where a re-run is not.",
         *blocks,
-    ]
-
-
-def _render_outcome_recap(
-    targets: list[dict],
-    existing_prs: dict[str, int | None],
-    details: dict[str, dict] | None,
-    grafana_url: str = "",
-    carry_recap_rows: list[str] | None = None,
-) -> list[str]:
-    """Recap lines for groups that produced NO PR (no_fix/error): the reason and
-    the token spend, which are otherwise only visible in the Serge dashboard.
-    Empty when there is nothing to report.
-
-    ``carry_recap_rows`` are recap rows from an earlier same-day run whose groups
-    this run did not re-dispatch. The table above carries those groups' ``🚫``/
-    ``⚠️`` cells forward already; without their recap rows the marker survives
-    but its reason does not, which is exactly how a reader ends up at a bare
-    ``⚠️ task failed`` with nowhere to go."""
-    details = details or {}
-    rows: list[str] = []
-    validation_blocks: list[str] = []
-    for target in targets:
-        fp = target_fingerprint(target)
-        if existing_prs.get(fp):  # a PR is the outcome; no recap needed
-            continue
-        distilled = details.get(fp)
-        if not distilled:
-            continue
-        model_cell = group_label(target)
-        spend = f"{_fmt_tokens(distilled.get('prompt_tokens'))} / {_fmt_tokens(distilled.get('completion_tokens'))}"
-        cells = [
-            model_cell,
-            _reason_cell(distilled),
-            f"`{distilled['model']}`" if distilled.get("model") else "—",
-            spend,
-            _evidence_cell(target, grafana_url),
-        ]
-        rows.append("| " + " | ".join(_md_cell(c) for c in cells) + " |")
-        validation_blocks += _render_normalizer_block(
-            model_cell, distilled.get("normalizer_error")
-        )
-        validation_blocks += _render_patch_apply_block(
-            model_cell, distilled.get("patch_apply_error")
-        )
-    rows += list(carry_recap_rows or [])
-    if not rows:
-        return []
-    return [
-        "",
-        "## Outcome recap",
-        "",
-        "Why each group that opened no PR ended without one, and what it cost — "
-        "surfaced here from the Serge dashboard. **Failing tests** links straight "
-        "to each test's dashboard view, since these are the groups a human has to "
-        "pick up.",
-        "",
-        "| Group | Reason | LLM | Tokens (in / out) | Failing tests |",
-        "| --- | --- | --- | --- | --- |",
-        *rows,
-        *validation_blocks,
-        *_unverified_branch_blocks(targets, details, existing_prs),
     ]
 
 
@@ -3625,6 +3498,109 @@ def _render_superseded_report(targets: list[dict]) -> list[str]:
     return lines
 
 
+_RESULT_REASON_CHARS = 160
+_BATCH_ERROR_CHARS = 80
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z`(\[])")
+
+
+def _short_text(text: str, limit: int = _RESULT_REASON_CHARS) -> str:
+    """First sentence, at most ``limit`` characters."""
+    first = _SENTENCE_END.split((text or "").strip(), maxsplit=1)[0].strip()
+    first = first.rstrip(".") if first.endswith(".") else first
+    return first if len(first) <= limit else first[: limit - 1].rstrip() + "…"
+
+
+def short_reason(reason: str) -> str:
+    """Serge's no-fix/error reason, reduced to what fits a table cell.
+
+    ``_distill_outcome`` gives the reason's first line, prefixed with the GPU
+    verdict (``[not_reproduced] GPU reproduce: …``) and suffixed with the
+    failing checker (``— normalizer: …``). Keep the verdict as words, the
+    environment classification's own explanation, the first sentence of the
+    rest, and the checker."""
+    reason = (reason or "").strip()
+    suffix = ""
+    for marker in (" — normalizer: ", " — patch apply: "):
+        if marker in reason:
+            reason, rest = reason.split(marker, 1)
+            suffix = f" ({marker.strip(' —:')}: {_short_text(rest, 60)})"
+            break
+    match = re.match(r"\[(\w+)\]\s*(.*)", reason, re.S)
+    verdict, rest = (match.group(1), match.group(2)) if match else ("", reason)
+    if verdict == "not_reproduced":
+        return "not reproduced at the base commit" + suffix
+    env = re.search(r"ENVIRONMENT issue \((.*)\)", rest, re.S)
+    if env:
+        return "environment: " + _short_text(env.group(1)) + suffix
+    # Every investigated group was reproduced first; saying so is noise.
+    words = "" if verdict == "reproduced" else verdict.replace("_", " ")
+    text = _short_text(rest)
+    if words and text:
+        text = f"{words}: {text}"
+    return (text or words) + suffix
+
+
+def _linked_label(target: dict, grafana_url: str) -> str:
+    """:func:`group_label` with its first model linked to a failing test's
+    dashboard page (the attribution stays outside the link, so ``#<pr>`` still
+    cross-references)."""
+    label = group_label(target)
+    url = _first_test_url(target, grafana_url)
+    if not url:
+        return label
+    return re.sub(r"^`([^`]+)`", lambda m: f"[`{m.group(1)}`]({url})", label, count=1)
+
+
+def _batch_error(target: dict) -> str:
+    """The error a group fails with: the Fix failures batch's own error (type +
+    message key) when it came from there, else the coarse failure mode."""
+    batch = target.get("batch") or {}
+    if batch.get("signal"):
+        error = batch["signal"] + (
+            f": {batch['message_key']}" if batch.get("message_key") else ""
+        )
+    else:
+        error = target.get("failure_mode") or ""
+    error = error.replace("`", "'")
+    if len(error) > _BATCH_ERROR_CHARS:
+        error = error[: _BATCH_ERROR_CHARS - 1].rstrip() + "…"
+    return f"`{error}`" if error else ""
+
+
+def _batch_cell(target: dict, grafana_url: str) -> str:
+    error = _batch_error(target)
+    label = _linked_label(target, grafana_url)
+    return f"{label} · {error}" if error else label
+
+
+def _result_cell(
+    fingerprint: str,
+    existing_prs: dict[str, int | None],
+    statuses: dict[str, str],
+    details: dict[str, dict],
+) -> str:
+    """The whole outcome in one cell: the PR, or why there is none."""
+    pr = existing_prs.get(fingerprint)
+    if pr:
+        return f"#{pr}"
+    status = statuses.get(fingerprint)
+    distilled = details.get(fingerprint) or {}
+    reason = short_reason(distilled.get("reason") or "")
+    branch = distilled.get("branch")
+    if branch:
+        reason = (
+            f"{reason} — " if reason else ""
+        ) + f"unverified patch on [`{branch}`]({_GH}/tree/{branch})"
+    if status == "no_fix":
+        return f"🚫 {reason or 'no safe fix'}"
+    if status == "error":
+        return f"⚠️ {reason or 'task failed'}"
+    return "⏳ running"
+
+
+_BATCH_TABLE_HEADER = "| Batch | Tests | Result | Task |"
+
+
 def render_tracking_issue_body(
     targets: list[dict],
     window: list[str],
@@ -3635,97 +3611,99 @@ def render_tracking_issue_body(
     carry_rows: list[str] | None = None,
     deferred: list[dict] | None = None,
     grafana_url: str | None = None,
-    carry_recap_rows: list[str] | None = None,
     skipped: list[dict] | None = None,
     job_ids: dict[str, str] | None = None,
     serge_url: str | None = None,
     task_repo: str | None = None,
 ) -> str:
-    """Markdown body for the per-run tracking issue. When a group already has an
-    open Serge PR (a follow-up), its number is written inline as ``#<pr>`` — that
-    both renders as a link here and registers a cross-reference on the PR, so the
-    issue links the PRs directly rather than relying on the PR body. Groups whose
-    PR Serge opens asynchronously show their branch until a later run resolves
-    the number (a follow-up next time).
+    """Markdown body for the per-run tracking issue: one table, one row per
+    dispatched group, refreshed in place as Serge runs.
 
-    ``grafana_url`` (default: ``$ITF_GRAFANA_URL``, same source as the dispatch
-    payload's ``test_links``) adds a per-test dashboard link to the groups that
-    ended WITHOUT a PR — the outcome recap and the deferred section. Those are
-    the rows whose next step is a human opening the failure, and they used to
-    name the tests without linking them. Unset, the columns render ``—``."""
+    The **Result** cell is the outcome: ``#<pr>`` (which also cross-references
+    the PR), ``🚫`` + the one-sentence reason Serge found no safe change,
+    ``⚠️`` + why the task failed, or ``⏳ running``. Cost and the full story
+    are on the task page (Task column). Groups held back and groups that
+    stopped failing are one line each; validation output and unverified
+    branches are collapsed under the table.
+
+    ``grafana_url`` (default: ``$ITF_GRAFANA_URL``) links each group's model to
+    one of its failing tests on the dashboard."""
     existing_prs = existing_prs or {}
     statuses = statuses or {}
+    details = details or {}
     if grafana_url is None:
         grafana_url = (os.environ.get("ITF_GRAFANA_URL") or "").strip()
     win = f"{window[0]} → {window[-1]}" if window else "?"
+    batches = len(targets) + len(carry_rows or [])
+    source = (
+        f" from [Fix failures]({grafana_url.rstrip('/')}/d/pytest-test-health/fix-failures)"
+        if grafana_url and any(t.get("batch") for t in targets)
+        else ""
+    )
     lines = [
         tracking_issue_marker(run_key),
         "",
-        f"Automated **integration-failure triage** for the daily CI window `{win}`.",
+        f"Nightly integration-failure triage, **{run_key}** (CI window `{win}`): "
+        f"Serge took {batches} failure batch{'' if batches == 1 else 'es'}{source}. "
+        "_AI-generated — verify before acting._ PRs link here as Serge opens them; "
+        "🔒 task pages need the VPN and a Serge login.",
         "",
-        "This issue was generated by AI-assisted automation. The grouping, summaries, and "
-        "recommended follow-up can be incomplete or misleading; verify the failures before acting.",
-        "",
-        "Serge dispatched one task per failure group below — each opens or updates its own "
-        "PR on a `serge/fix/itf-<fingerprint>` branch. This table is refreshed in place as "
-        "Serge runs: a group links its `#<pr>` when opened, shows `🚫 no fix` when Serge "
-        "found no safe change, `⚠️ task failed` on error, or `(pending)` while still running "
-        "(a late PR links on the next nightly run).",
-        "",
-        "The **Task** column links Serge's own page for the run — the steps it went "
-        "through, what each tool cost, and the full task text. 🔒 means it is not "
-        "public: the host is VPN-internal and the page needs a Serge login. A task "
-        "links once Serge has accepted it, so the column fills in on the first "
-        "refresh after dispatch.",
-        "",
-        "## Dispatched failure groups",
-        "",
-        "| Model | Error | Occurrences | PR | Task |",
-        "| --- | --- | --- | --- | --- |",
+        _BATCH_TABLE_HEADER,
+        "| --- | --- | --- | --- |",
     ]
     for target in targets:
         fp = target_fingerprint(target)
-        model_cell = group_label(target)
-        summary = signature_summary(target["failures"])
-        mode = target.get("failure_mode") or "mixed"
-        error_cell = f"{mode} — {summary}" if summary else mode
-        pr = existing_prs.get(fp)
-        status = statuses.get(fp)
-        if pr:
-            pr_cell = f"#{pr}"
-        elif status == "no_fix":
-            pr_cell = "🚫 no fix"
-        elif status == "error":
-            pr_cell = "⚠️ task failed"
-        else:
-            pr_cell = f"`{task_branch_prefix(fp)}` (pending)"
         cells = [
-            model_cell,
-            error_cell,
+            _batch_cell(target, grafana_url),
             str(len(target["failures"])),
-            pr_cell,
+            _result_cell(fp, existing_prs, statuses, details),
             _task_cell(fp, job_ids, serge_url, task_repo),
         ]
         lines.append("| " + " | ".join(_md_cell(c) for c in cells) + " |")
     # Rows carried from earlier same-day runs that already have a PR / outcome, so
-    # a re-run's shuffled groups don't drop them (and their PR links) from the table.
-    for row in carry_rows or []:
-        lines.append(row)
+    # a re-run's groups don't drop them (and their PR links) from the table.
+    lines += carry_rows or []
     lines += _render_deferred_section(deferred, grafana_url)
-    lines += _render_superseded_report(targets)
     if skipped:
-        # Deliberately one sentence, not a table, and NOT inside the deferred
-        # sections: nobody needs to act on these. No `| PR |` header either, so
-        # _carry_forward_rows cannot adopt anything here as a dispatched row.
-        lines += ["", settled_sentence(skipped)]
-    lines += _render_outcome_recap(
-        targets, existing_prs, details, grafana_url, carry_recap_rows
-    )
+        # Nobody needs to act on these: one line, outside the table.
+        names = [f"`{t.get('model') or t.get('label') or '?'}`" for t in skipped]
+        lines += ["", "Stopped failing before this run: " + ", ".join(names) + "."]
+    lines += _render_superseded_report(targets)
+    lines += _diagnostic_blocks(targets, existing_prs, details)
     lines += [
         "",
-        f"_Generated {datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()}._",
+        f"_Updated {datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()}._",
     ]
     return "\n".join(lines)
+
+
+def _diagnostic_blocks(
+    targets: list[dict],
+    existing_prs: dict[str, int | None],
+    details: dict[str, dict],
+) -> list[str]:
+    """Collapsed under the table, for groups that opened no PR: the normalizer
+    or patch-apply output that rejected a patch (so a reviewer can tell a bad
+    patch from a broken checker) and how to finish an unverified branch."""
+    blocks: list[str] = []
+    for target in targets:
+        fp = target_fingerprint(target)
+        if existing_prs.get(fp):
+            continue
+        distilled = details.get(fp) or {}
+        label = group_label(target)
+        blocks += _render_normalizer_block(label, distilled.get("normalizer_error"))
+        blocks += _render_patch_apply_block(label, distilled.get("patch_apply_error"))
+    unverified = _unverified_branch_blocks(targets, details, existing_prs)
+    if unverified:
+        blocks += [
+            "",
+            "<details><summary>Unverified branches — how to finish them</summary>",
+            *unverified,
+            "",
+            "</details>",
+        ]
+    return blocks
 
 
 def _task_cell(
@@ -3785,98 +3763,61 @@ def _find_open_tracking_issue(
         page += 1
 
 
-def _row_group_model(cell: str) -> str:
-    """The model name a rendered table cell is about. ``group_label`` writes it
-    backticked and may append an attribution (``\u0060kimi_k25\u0060 (regressed by PR
-    #47573)``), so take the backticked head and fall back to the bare cell."""
-    match = re.match(r"\s*`([^`]+)`", cell)
-    return (match.group(1) if match else cell.strip("`")).strip()
-
-
-def _carry_forward_recap_rows(existing_body: str, targets: list[dict]) -> list[str]:
-    """Outcome-recap rows from the issue's prior state, for groups NOT in this
-    run's targets.
-
-    ``_carry_forward_rows`` keeps those groups' ``🚫``/``⚠️`` cells in the table
-    above, but the recap is re-rendered from THIS run's poll details only — so a
-    carried group kept its marker and lost the reason behind it. That is how the
-    2026-08-18 `deepseek_vl` group came to read as a bare ``⚠️ task failed`` with
-    no row explaining that its dispatch died on an expired OIDC bearer."""
-    if not existing_body:
-        return []
-    current = {(t.get("model") or "").strip() for t in targets}
-    rows: list[str] = []
-    in_table = False
-    for line in existing_body.splitlines():
-        s = line.strip()
-        if s.startswith("| Group ") and "| Reason |" in s:
-            in_table = True
-            continue
-        if in_table and s.startswith("| ---"):
-            continue
-        if in_table:
-            if not s.startswith("|"):
-                break  # table ended
-            cells = [c.strip() for c in s.strip("|").split("|")]
-            if len(cells) < 5:
-                continue
-            if _row_group_model(cells[0]) not in current:
-                rows.append(line.rstrip())
-    return rows
+def _row_key(cell: str) -> str:
+    """A table row's group cell without its link targets, to match rows across
+    renders (the dashboard URL in a link may differ, the text does not)."""
+    return re.sub(r"\]\([^)]*\)", "]", cell).strip()
 
 
 def _carry_forward_rows(existing_body: str, targets: list[dict]) -> list[str]:
-    """Table rows from the issue's prior state that already have an open PR
-    (``#<n>``) or a terminal marker (``🚫``/``⚠️``), for groups NOT in this run's
-    targets. A later same-day run re-renders the table from its own (shuffled)
-    groups; without this, already-acted-on groups — and their PR links — vanish
-    from the table. Still-``(pending)`` prior rows are dropped (never acted on)."""
+    """Table rows from the issue's prior state that already have a PR (``#<n>``)
+    or a terminal marker (``🚫``/``⚠️``), for groups NOT in this run's targets.
+    A later same-day run re-renders the table from its own groups; without
+    this, already-acted-on groups — and their PR links — vanish from the table.
+    Still-running rows are dropped (never acted on).
+
+    Reads this table (Batch | Tests | Result | Task) and the one before it
+    (Model | Error | Occurrences | PR | Task), re-rendering an old row in the
+    new columns."""
     if not existing_body:
         return []
-    current = {(t.get("model") or "").strip() for t in targets}
+    grafana_url = (os.environ.get("ITF_GRAFANA_URL") or "").strip()
+    current = {_row_key(_md_cell(_batch_cell(t, grafana_url))) for t in targets}
+    current_models = {(t.get("model") or "").strip() for t in targets}
     rows: list[str] = []
-    in_table = False
+    layout = None
     for line in existing_body.splitlines():
         s = line.strip()
+        if s.startswith("| Batch ") and "| Result |" in s:
+            layout = "batch"
+            continue
         if s.startswith("| Model ") and "| PR |" in s:
-            in_table = True
+            layout = "model"
             continue
-        if in_table and s.startswith("| ---"):
+        if layout is None or s.startswith("| ---"):
             continue
-        if in_table:
-            if not s.startswith("|"):
-                break  # table ended
-            cells = [c.strip() for c in s.strip("|").split("|")]
+        if not s.startswith("|"):
+            layout = None  # table ended
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if layout == "model":
             if len(cells) < 4:
                 continue
-            model = _row_group_model(cells[0])
-            # Index 3, not -1: the table gained a trailing Task column, and a row
-            # carried from an issue body written before that has four cells while
-            # a new one has five. Reading the last cell would test the Task link
-            # for `#`/🚫/⚠️ and silently drop every resolved row.
-            pr_cell = cells[3]
-            resolved = pr_cell.startswith("#") or "🚫" in pr_cell or "⚠️" in pr_cell
-            if resolved and model not in current:
-                rows.append(_padded_row(cells))
+            model = re.match(r"\s*`([^`]+)`", cells[0])
+            if (model.group(1) if model else cells[0].strip("`")) in current_models:
+                continue
+            cells = [cells[0], cells[2], cells[3], cells[4] if len(cells) > 4 else "—"]
+        elif _row_key(cells[0]) in current:
+            continue
+        cells = (cells + ["—"] * _DISPATCH_TABLE_COLUMNS)[:_DISPATCH_TABLE_COLUMNS]
+        result = cells[2]
+        if result.startswith("#") or "🚫" in result or "⚠️" in result:
+            rows.append("| " + " | ".join(cells) + " |")
     return rows
 
 
-# Columns in the dispatched-groups table: Model, Error, Occurrences, PR, Task.
-_DISPATCH_TABLE_COLUMNS = 5
-
-
-def _padded_row(cells: list[str]) -> str:
-    """Re-render a carried row at the current column count.
-
-    A row from an issue body written before the Task column exists has one cell
-    too few; Markdown renders the shortfall as empty, which is fine, but a row
-    from a body with MORE columns would push its extra cell past the header. Pad
-    or trim so a carried row always lines up with the table it is joining.
-    """
-    cells = list(cells[:_DISPATCH_TABLE_COLUMNS])
-    while len(cells) < _DISPATCH_TABLE_COLUMNS:
-        cells.append("—")
-    return "| " + " | ".join(cells) + " |"
+# Columns in the dispatched-groups table: Batch, Tests, Result, Task.
+_DISPATCH_TABLE_COLUMNS = 4
 
 
 def ensure_tracking_issue(
@@ -4091,7 +4032,6 @@ def reconcile_tracking_issue(
     carry_rows: list[str] | None = None,
     deferred: list[dict] | None = None,
     dispatch_errors: dict[str, str] | None = None,
-    carry_recap_rows: list[str] | None = None,
     skipped: list[dict] | None = None,
 ) -> dict[str, int | None]:
     """Poll open PRs after dispatch and refresh the tracking-issue table in
@@ -4175,7 +4115,6 @@ def reconcile_tracking_issue(
                 details,
                 carry_rows,
                 deferred=deferred,
-                carry_recap_rows=carry_recap_rows,
                 skipped=skipped,
                 job_ids=job_ids,
                 serge_url=serge_url,
@@ -5834,7 +5773,6 @@ def main(argv: list[str] | None = None) -> int:
     # Carry forward PR'd / resolved rows from an earlier same-day run so this run's
     # (shuffled) groups don't drop them from the table. Best-effort, read-only.
     carry_rows: list[str] = []
-    carry_recap_rows: list[str] = []
     try:
         found = (
             _find_open_tracking_issue(args.repo, run_key, gh_token)
@@ -5843,7 +5781,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         if found is not None:
             carry_rows = _carry_forward_rows(found[1], targets)
-            carry_recap_rows = _carry_forward_recap_rows(found[1], targets)
     except (urllib.error.HTTPError, urllib.error.URLError):
         pass
     issue_body = render_tracking_issue_body(
@@ -5853,7 +5790,6 @@ def main(argv: list[str] | None = None) -> int:
         existing_prs,
         carry_rows=carry_rows,
         deferred=deferred,
-        carry_recap_rows=carry_recap_rows,
         skipped=settled,
     )
 
@@ -5987,7 +5923,6 @@ def main(argv: list[str] | None = None) -> int:
             carry_rows=carry_rows,
             deferred=deferred,
             dispatch_errors=dispatch_errors,
-            carry_recap_rows=carry_recap_rows,
             skipped=settled,
         )
     # Surface a hard failure only when we had work but landed nothing.
