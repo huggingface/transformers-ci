@@ -34,13 +34,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from ..otel.trace_exporter import (
+    ci_run_origin_labels,
     extract_failure_details,
     extract_trace_rows,
     fetch_github_commit_message_cached,
     repository_from_pr_url,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # test_rows columns, in published order. Kept explicit (and additive-only across
 # schema versions) so the Parquet schema is stable for downstream consumers.
@@ -83,6 +84,10 @@ RUN_ROLLUP_COLUMNS = [
     "job_count",
     "commit_sha",
     "commit_message",
+    "ci_event",
+    "hardware",
+    "ci_github_event",
+    "ci_caller",
 ]
 
 
@@ -204,9 +209,8 @@ class RunRollupAccumulator:
         # (service, provider, pr, run_id, test_job) -> aggregate
         self._job_agg: dict[tuple[str, str, str, str, str], dict] = {}
         self._run_jobs: dict[tuple[str, str, str, str], set[str]] = {}
-        # (service, provider, pr, run_id) -> {"commit_sha", "repository"}; commit
-        # metadata is run-level so it's resolved to a message once in `rows`.
-        self._run_commit: dict[tuple[str, str, str, str], dict[str, str]] = {}
+        # Caller and commit metadata belong to the run, not individual jobs.
+        self._run_info: dict[tuple[str, str, str, str], dict[str, str]] = {}
         self._commit_message_fetcher = (
             commit_message_fetcher or fetch_github_commit_message_cached
         )
@@ -230,20 +234,17 @@ class RunRollupAccumulator:
         run_key = (service, provider, pr, run_id)
         self._run_jobs.setdefault(run_key, set()).add(job)
 
+        run_info = self._run_info.setdefault(run_key, {})
+        run_info.update(ci_run_origin_labels(trace_info))
         commit_sha = str(trace_info.get("commit_sha", ""))
-        if commit_sha:
-            existing = self._run_commit.get(run_key)
-            if existing is None or not existing.get("commit_sha"):
-                repository = str(trace_info.get("repository", ""))
-                if not repository:
-                    repository = repository_from_pr_url(
-                        str(trace_info.get("pr_url", ""))
-                    )
-                self._run_commit[run_key] = {
-                    "commit_sha": commit_sha,
-                    "repository": repository,
-                }
+        if commit_sha and not run_info.get("commit_sha"):
+            repository = str(trace_info.get("repository", ""))
+            if not repository:
+                repository = repository_from_pr_url(str(trace_info.get("pr_url", "")))
+            run_info.update(commit_sha=commit_sha, repository=repository)
 
+        ci_event = str(trace_info.get("ci_event", "none"))
+        hardware = str(trace_info.get("hardware", "unknown"))
         key = (service, provider, pr, run_id, job)
         agg = self._job_agg.get(key)
         if agg is None:
@@ -254,6 +255,8 @@ class RunRollupAccumulator:
                 "pr": pr,
                 "run_id": run_id,
                 "test_job": job,
+                "ci_event": ci_event,
+                "hardware": hardware,
                 "total_tests": 0,
                 "failed_tests": 0,
                 "duration_seconds": 0.0,
@@ -261,6 +264,11 @@ class RunRollupAccumulator:
                 "end_time": end,
             }
             self._job_agg[key] = agg
+        if agg["ci_event"] == "none":
+            agg["ci_event"] = ci_event
+        # One existing rollup row can include more than one hardware class.
+        if agg["hardware"] != hardware:
+            agg["hardware"] = "mixed"
         agg["total_tests"] += total
         agg["failed_tests"] += failed
         agg["duration_seconds"] += duration
@@ -273,7 +281,7 @@ class RunRollupAccumulator:
         # Resolve each run's commit subject once (cached + deduped by run) so the
         # GitHub lookup doesn't repeat per job row.
         commit_messages: dict[tuple[str, str, str, str], str] = {}
-        for run_key, commit in self._run_commit.items():
+        for run_key, commit in self._run_info.items():
             sha = commit.get("commit_sha", "")
             repository = commit.get("repository", "")
             commit_messages[run_key] = (
@@ -288,9 +296,11 @@ class RunRollupAccumulator:
             agg["passed_tests"] = agg["total_tests"] - agg["failed_tests"]
             run_key = (agg["service_name"], agg["provider"], agg["pr"], agg["run_id"])
             agg["job_count"] = len(self._run_jobs.get(run_key, set()))
-            commit = self._run_commit.get(run_key, {})
-            agg["commit_sha"] = commit.get("commit_sha", "")
+            run_info = self._run_info[run_key]
+            agg["commit_sha"] = run_info.get("commit_sha", "")
             agg["commit_message"] = commit_messages.get(run_key, "")
+            agg["ci_github_event"] = run_info.get("ci_github_event", "unknown")
+            agg["ci_caller"] = run_info.get("ci_caller", "unknown")
             rollups.append({col: agg[col] for col in RUN_ROLLUP_COLUMNS})
         return rollups
 

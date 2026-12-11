@@ -90,6 +90,12 @@ GROUP BY model ORDER BY fails DESC;
 
 - Coverage reflects what the stack actually traced — uninstrumented workflows
   are absent here too.
+- In `run_rollups`, `ci_event` is the caller's existing CI family. `ci_github_event`
+  records the GitHub trigger, and `ci_caller` is the top-level workflow. Origin
+  fields that were not recorded are `unknown`. `hardware` is `mixed` if the job
+  rollup combines multiple hardware classes.
+- Earlier `run_rollups` partitions may not have the v2 fields. Use a name-based
+  schema union (e.g. DuckDB's `union_by_name = true`) when reading both versions.
 - Columns are additive across schema versions; `current_view.json.schema_version`
   is bumped on any change.
 """

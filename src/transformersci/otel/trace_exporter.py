@@ -58,7 +58,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from functools import lru_cache
 from itertools import islice
@@ -2565,6 +2565,21 @@ def hardware_display(raw: str) -> str:
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
+CI_RUN_ORIGIN_ATTRIBUTES = {
+    "ci_github_event": "transformers.test.ci_github_event",
+    "ci_caller": "transformers.test.ci_caller",
+}
+
+
+def ci_run_origin_labels(trace_info: Mapping[str, object]) -> dict[str, str]:
+    """Keep unknown origin off Prometheus labels so legacy series keep their identity."""
+    return {
+        label: str(value)
+        for label in CI_RUN_ORIGIN_ATTRIBUTES
+        if (value := trace_info.get(label)) not in (None, "", "unknown")
+    }
+
+
 def extract_trace_rows(
     trace: dict,
 ) -> tuple[dict[str, str | int], list[dict[str, str | float]]]:
@@ -2595,6 +2610,7 @@ def extract_trace_rows(
     process_commit_sha = ""
     process_service_version = ""
     process_ci_event = ""
+    process_run_origin: dict[str, str] = {}
     process_hardware = ""
     # transformers.test.runner.* (configure-ci-otel's runner fact sheet), keys
     # without the prefix. Absent on traces from before it or off GitHub runners.
@@ -2663,6 +2679,10 @@ def extract_trace_rows(
         process_ci_event = process_tags.get(
             "transformers.test.ci_event", process_ci_event
         )
+        for label, attribute in CI_RUN_ORIGIN_ATTRIBUTES.items():
+            value = process_tags.get(attribute)
+            if value and value != "unknown":
+                process_run_origin[label] = value
         # Hardware class name (e.g. "single-gpu"/"multi-gpu"/"cpu"). Stamped by
         # the CI job; falls back to a coarse class derived from the job name for
         # legacy traces. The dashboards value-map it to CPU/GPU/xGPU.
@@ -2781,6 +2801,10 @@ def extract_trace_rows(
 
     info: dict[str, str | int] = {
         "ci_event": process_ci_event or "none",
+        **{
+            label: process_run_origin.get(label, "unknown")
+            for label in CI_RUN_ORIGIN_ATTRIBUTES
+        },
         "hardware": process_hardware or hardware_from_job(process_job),
         "commit_sha": process_commit_sha,
         "end_time": end_time,
@@ -3383,12 +3407,16 @@ def extract_run_active_metrics(
     latest_by_key: dict[tuple[str, str], dict[str, str | int]] = {}
     earliest_start_by_key: dict[tuple[str, str], int] = {}
     jobs_by_pr_run: dict[tuple[str, str], set[str]] = {}
+    origin_by_pr_run: dict[tuple[str, str], dict[str, str]] = {}
     for trace_info, _rows in extracted:
         pr = str(trace_info.get("pr", "none"))
         run_id = str(trace_info.get("run_id", ""))
         if not run_id:
             continue
         poll_key = ("pr", pr) if pr.isdigit() else ("run", run_id)
+        origin_by_pr_run.setdefault((pr, run_id), {}).update(
+            ci_run_origin_labels(trace_info)
+        )
         test_job = str(trace_info.get("test_job", ""))
         if test_job and test_job != "unknown":
             jobs_by_pr_run.setdefault((pr, run_id), set()).add(test_job)
@@ -3472,6 +3500,7 @@ def extract_run_active_metrics(
             # run has — everything else waits on the roll-up gate — so without
             # it there is no way to filter one.
             "ci_event": str(info["ci_event"]),
+            **origin_by_pr_run[(pr, run_id)],
             "pr": pr,
             "provider": str(info["provider"]),
             "run_id": run_id,
@@ -3674,6 +3703,7 @@ def extract_run_info_metrics(
     # One candidate per run identity, preferring the trace with both a commit SHA
     # and a repository (needed for the GitHub lookup) and the latest start time.
     best_by_run: dict[tuple[str, str, str, str], tuple[int, dict[str, str]]] = {}
+    origin_by_run: dict[tuple[str, str, str, str], dict[str, str]] = {}
     for trace_info, rows in extracted:
         if not rows:
             continue
@@ -3683,6 +3713,7 @@ def extract_run_info_metrics(
             str(trace_info.get("pr", "none")),
             str(trace_info.get("run_id", trace_info.get("trace_id", "unknown"))),
         )
+        origin_by_run.setdefault(run_key, {}).update(ci_run_origin_labels(trace_info))
         repository = str(trace_info.get("repository", ""))
         pr_url = str(trace_info.get("pr_url", ""))
         if not repository and pr_url:
@@ -3719,6 +3750,7 @@ def extract_run_info_metrics(
         if not commit_message and commit_sha:
             commit_message = commit_sha[:12]
         labels = {
+            **origin_by_run[(service_name, provider, pr, run_id)],
             "commit_message": commit_message,
             "commit_sha": commit_sha,
             "html_url": github_commit_html_url(repository, commit_sha),
@@ -4351,6 +4383,7 @@ def extract_run_rollup_metrics(
         "# TYPE pytest_run_job_wall_seconds gauge",
     ]
     run_aggregates: dict[tuple[str, str, str, str], dict[str, object]] = {}
+    origin_by_run: dict[tuple[str, str, str, str], dict[str, str]] = {}
     job_aggregates: dict[tuple[str, str, str, str, str], dict[str, object]] = {}
 
     for trace_info, rows in extracted:
@@ -4377,6 +4410,7 @@ def extract_run_rollup_metrics(
             str(trace_info.get("pr", "none")),
             str(trace_info.get("run_id", trace_info.get("trace_id", "unknown"))),
         )
+        origin_by_run.setdefault(run_key, {}).update(ci_run_origin_labels(trace_info))
         if run_key not in run_aggregates:
             run_aggregates[run_key] = {
                 "ci_event": str(trace_info.get("ci_event", "none")),
@@ -4527,6 +4561,7 @@ def extract_run_rollup_metrics(
         end_time_seconds = int(aggregate["end_time"]) / 1_000_000
         run_labels = {
             "ci_event": str(aggregate.get("ci_event", "none")),
+            **origin_by_run[(service_name, provider, pr, run_id)],
             "pr": pr,
             "provider": provider,
             "run_id": run_id,
@@ -4590,6 +4625,7 @@ def extract_run_rollup_metrics(
         )
         job_labels = {
             "ci_event": str(aggregate.get("ci_event", "none")),
+            **origin_by_run[(service_name, provider, pr, run_id)],
             "hardware": hardware,
             "pr": pr,
             "provider": provider,
