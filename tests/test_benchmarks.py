@@ -473,7 +473,9 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             "/benchmarks/memory/day-22/time.html"
         )
         time_html = body.decode().replace("'", '"')
-        assert status == 200 and headers == {} and "<script" not in time_html
+        assert status == 200 and headers == {}
+        assert page.TIMELINE_RESIZE in body.decode()
+        assert time_html.count("<script") == 1
         assert (
             "Sampled host time" in time_html and "app.py:1 main&lt;b&gt;" in time_html
         )

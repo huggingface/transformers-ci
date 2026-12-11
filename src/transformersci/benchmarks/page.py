@@ -117,9 +117,21 @@ def table(headings, rows):
     )
 
 
-def document(title, body, theme="dark"):
+TIMELINE_RESIZE = """<script>
+window.addEventListener('message', (event) => {
+  const frame = document.querySelector('iframe.kernel-timeline');
+  if (!frame || event.source !== frame.contentWindow || event.data?.type !== 'tperf:timeline-height') return;
+  const height = event.data.height;
+  if (Number.isSafeInteger(height) && height > 0 && height <= 100000) {
+    frame.style.height = (height + frame.offsetHeight - frame.clientHeight) + 'px';
+  }
+});
+</script>"""
+
+
+def document(title, body, theme="dark", *, timeline=False):
     nav = dashboard_ui.header("Benchmarks", theme)
-    return f'<!doctype html><html lang="en" data-theme="{theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Transformers CI</title><style>{CSS}</style></head><body>{nav}<main>{body}</main></body></html>'
+    return f'<!doctype html><html lang="en" data-theme="{theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Transformers CI</title><style>{CSS}</style>{TIMELINE_RESIZE if timeline else ""}</head><body>{nav}<main>{body}</main></body></html>'
 
 
 def chart(points, metric, unit, step=None):
@@ -252,7 +264,14 @@ def memory_file(path, theme="dark"):
                 + f'<p class="meta">{back}</p>'
                 + fragment["body"]
             )
-            return 200, document(fragment["title"], body, theme).encode(), text, {}
+            return (
+                200,
+                document(
+                    fragment["title"], body, theme, timeline=name == "time.html"
+                ).encode(),
+                text,
+                {},
+            )
         if name == "time.html":
             return missing
         if name == "memory-viz.html":
