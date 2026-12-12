@@ -114,6 +114,8 @@ def make_trace(
     commit_sha: str = "",
     ci_event: str = "",
     hardware: str = "",
+    ci_github_event: str = "",
+    ci_caller: str = "",
 ) -> dict:
     tags = [
         make_tag("transformers.test.provider", provider),
@@ -129,6 +131,10 @@ def make_trace(
         tags.append(make_tag("transformers.test.ci_event", ci_event))
     if hardware:
         tags.append(make_tag("transformers.test.hardware", hardware))
+    if ci_github_event:
+        tags.append(make_tag("transformers.test.ci_github_event", ci_github_event))
+    if ci_caller:
+        tags.append(make_tag("transformers.test.ci_caller", ci_caller))
     return {
         "processes": {
             "pytest-process": {
@@ -1256,6 +1262,58 @@ def test_run_rollup_metrics_carry_ci_event_label() -> None:
     assert 'ci_event="none"' in legacy_run_lines[0]
 
 
+def test_ci_origin_changes_only_run_and_job_series() -> None:
+    fields = {
+        "trace_id": "trace-daily",
+        "run_id": "2000:1",
+        "job": "run_models_gpu",
+        "pr": "main",
+        "ci_event": "daily",
+        "spans": [
+            make_test_span(
+                process_id="pytest-process",
+                nodeid="tests/test_a.py::TestX::test_one",
+                start_time=1_000_000,
+                duration=1_000_000,
+            )
+        ],
+    }
+    legacy = make_trace(**fields)
+    tagged = make_trace(
+        **fields, ci_github_event="schedule", ci_caller="self-scheduled-caller"
+    )
+    legacy_info, legacy_rows = trace_exporter.extract_trace_rows(legacy)
+    info, rows = trace_exporter.extract_trace_rows(tagged)
+    assert rows == legacy_rows
+    assert info["ci_event"] == legacy_info["ci_event"] == "daily"
+    assert legacy_info["ci_caller"] == legacy_info["ci_github_event"] == "unknown"
+    assert trace_exporter.extract_per_test_duration_metrics([tagged]) == (
+        trace_exporter.extract_per_test_duration_metrics([legacy])
+    )
+    assert trace_exporter.extract_main_per_test_duration_metrics([tagged]) == (
+        trace_exporter.extract_main_per_test_duration_metrics([legacy])
+    )
+
+    # Removing only the two new labels recovers the complete legacy rollup.
+    run_metrics = trace_exporter.extract_run_rollup_metrics([tagged])
+    assert [
+        line.replace('ci_caller="self-scheduled-caller",', "").replace(
+            'ci_github_event="schedule",', ""
+        )
+        for line in run_metrics
+    ] == trace_exporter.extract_run_rollup_metrics([legacy])
+    run_info = trace_exporter.extract_run_info_metrics([tagged])
+    for lines, name in (
+        (run_metrics, "pytest_run_start_time_seconds"),
+        (run_metrics, "pytest_run_job_total_tests"),
+        (run_info, "pytest_run_info"),
+    ):
+        samples = metric_lines(lines, name)
+        assert len(samples) == 1
+        assert 'ci_caller="self-scheduled-caller"' in samples[0]
+        assert 'ci_github_event="schedule"' in samples[0]
+
+
 def test_extract_trace_rows_reads_hardware_and_falls_back_by_job_name() -> None:
     """Explicit transformers.test.hardware is used verbatim; legacy traces (no
     attr) fall back to a coarse class derived from the job name."""
@@ -2087,6 +2145,8 @@ def test_extract_run_active_metrics_labels_the_ci_event() -> None:
         job="run_models_gpu",
         pr="main",
         ci_event="daily",
+        ci_github_event="schedule",
+        ci_caller="self-scheduled-flash-attn-caller",
         spans=[
             make_test_span(
                 process_id="pytest-process",
@@ -2107,6 +2167,9 @@ def test_extract_run_active_metrics_labels_the_ci_event() -> None:
     job_active = metric_lines(lines, "pytest_run_job_active")
     assert len(run_active) == 1 and 'ci_event="daily"' in run_active[0]
     assert len(job_active) == 1 and 'ci_event="daily"' in job_active[0]
+    for sample in run_active + job_active:
+        assert 'ci_github_event="schedule"' in sample
+        assert 'ci_caller="self-scheduled-flash-attn-caller"' in sample
 
 
 def test_extract_run_active_metrics_dates_an_in_flight_run() -> None:

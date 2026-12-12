@@ -195,6 +195,9 @@ def test_build_run_rollups():
     assert single["passed_tests"] == 1
     assert single["job_count"] == 2  # both jobs in the run
     assert single["run_id"] == "run-1"
+    assert single["ci_event"] == "none"
+    assert single["ci_github_event"] == single["ci_caller"] == "unknown"
+    assert single["hardware"] == "gpu"
 
     multi = by_job["multi-gpu"]
     assert multi["total_tests"] == 1
@@ -204,6 +207,20 @@ def test_build_run_rollups():
     # No commit SHA on these fixtures -> commit columns stay empty (no fetch).
     assert single["commit_sha"] == ""
     assert single["commit_message"] == ""
+
+
+def test_run_rollup_keeps_one_job_row_across_hardware_classes():
+    traces = _sample_traces()
+    for trace, hardware in zip(traces, ("single-gpu", "multi-gpu"), strict=True):
+        tags = trace["processes"]["p0"]["tags"]
+        for tag in tags:
+            if tag["key"] == "transformers.test.job":
+                tag["value"] = "run_models_gpu"
+        tags.append(_tag("transformers.test.hardware", hardware))
+    [rollup] = tables.build_run_rollups(traces)
+    assert rollup["hardware"] == "mixed"
+    assert rollup["total_tests"] == 3
+    assert rollup["job_count"] == 1
 
 
 def test_run_rollups_carry_commit_message_resolved_once_per_run():
@@ -257,14 +274,34 @@ def test_write_parquet_roundtrip(tmp_path):
 
 
 def test_run_cycle_writes_partitions(tmp_path, monkeypatch):
-    pytest.importorskip("pyarrow")
-    monkeypatch.setattr(main, "iter_window_traces", lambda: iter(_sample_traces()))
+    pq = pytest.importorskip("pyarrow.parquet")
+    traces = _sample_traces()
+    tags = traces[0]["processes"]["p0"]["tags"]
+    tags += [
+        _tag("transformers.test.ci_event", "daily"),
+        _tag("transformers.test.hardware", "single-gpu"),
+        _tag("transformers.test.ci_github_event", "schedule"),
+        _tag("transformers.test.ci_caller", "self-scheduled-caller"),
+    ]
+    monkeypatch.setattr(main, "iter_window_traces", lambda: iter(traces))
 
     manifest_result = main.run_cycle(str(tmp_path), main.DEFAULT_BUCKET_URI)
 
     day_dir = tmp_path / "daily" / "1970-01-01"
     assert (day_dir / "test_rows.parquet").is_file()
-    assert (day_dir / "run_rollups.parquet").is_file()
+    runs = pq.read_table(day_dir / "run_rollups.parquet")
+    assert runs.column_names[-4:] == [
+        "ci_event",
+        "hardware",
+        "ci_github_event",
+        "ci_caller",
+    ]
+    by_job = {row["test_job"]: row for row in runs.to_pylist()}
+    assert by_job["single-gpu"]["ci_event"] == "daily"
+    assert by_job["single-gpu"]["hardware"] == "single-gpu"
+    for row in by_job.values():
+        assert row["ci_github_event"] == "schedule"
+        assert row["ci_caller"] == "self-scheduled-caller"
     assert (day_dir / "traces" / "trace-a.json").is_file()
     assert (day_dir / "traces" / "trace-b.json").is_file()
     assert (tmp_path / "README.md").is_file()

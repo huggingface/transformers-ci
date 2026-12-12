@@ -101,9 +101,9 @@ jobs:
       # The "Run all tests on GPU" step slugifies this into
       # transformers.test.ci_event; configure-ci-otel folds it into the span
       # resource attributes and the trace-exporter promotes it to the `ci_event`
-      # Prometheus label consumed by the daily dashboard. Every caller family
-      # (daily, nightly, past, flash-attn, PR comment CI, push) therefore lands
-      # on its own label value instead of all reporting as "daily".
+      # Prometheus label consumed by the daily dashboard. The regular daily
+      # and flash-attn callers both use "daily"; configure-ci-otel also records
+      # the top-level workflow and GitHub trigger in ci_caller / ci_github_event.
       CI_EVENT: ${{ inputs.ci_event }}
       # Fine-grained token with repo create/delete + discussion access on hf-ci-ephemeral-repos
       HF_CI_EPHEMERAL_REPO_MANIPULATION_TOKEN: ${{ secrets.HF_CI_EPHEMERAL_REPO_MANIPULATION_TOKEN }}
