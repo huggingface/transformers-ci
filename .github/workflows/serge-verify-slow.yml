@@ -118,8 +118,17 @@ jobs:
       options: --gpus all --shm-size "16gb" --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/
     outputs:
       verdict: ${{ steps.verdict.outputs.verdict }}
+    # Every step's stdout and stderr go through the credential mask. GitHub masks
+    # secrets in the log but not in artifacts, and --showlocals below prints the
+    # Hub auth headers of any test that fails inside a download: the reports
+    # carried HF_TOKEN into public artifacts until it was revoked (2026-12-12).
+    # A step only opts out (`shell: sh -e {0}`) when the mask is not installed yet.
+    defaults:
+      run:
+        shell: python3 -m transformersci.redact run -- sh -e {0}
     steps:
       - name: Install the verdict tool (transformers-ci)
+        shell: sh -e {0}
         run: python3 -m pip install "transformers-ci[agentic] @ git+https://github.com/huggingface/transformers-ci@${TRANSFORMERSCI_REF}"
         env:
           TRANSFORMERSCI_REF: ${{ inputs.transformersci_ref || 'main' }}
@@ -129,6 +138,7 @@ jobs:
       # installed when probing so a normal verify run is untouched.
       - name: Install the resource plugin (transformers-ci[otel])
         if: ${{ inputs.memory_probe }}
+        shell: sh -e {0}
         run: python3 -m pip install "transformers-ci[otel] @ git+https://github.com/huggingface/transformers-ci@${TRANSFORMERSCI_REF}"
         env:
           TRANSFORMERSCI_REF: ${{ inputs.transformersci_ref || 'main' }}
@@ -286,11 +296,21 @@ jobs:
           verdict=$(python3 -c "import json;print(json.load(open('reports/verify-result.json'))['verdict'])")
           echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
 
+      # The step-output mask covers the log; this covers what gets uploaded.
+      # Runs even when an earlier step failed, since the upload steps do too.
+      # The uploads require this step to succeed: if masking fails, nothing is
+      # uploaded rather than unmasked reports.
+      - name: Mask credentials in the reports
+        id: redact
+        if: ${{ always() }}
+        working-directory: /transformers
+        run: python3 -m transformersci.redact files reports/*
+
       # The JSONL is the readout: this workflow has no OTel endpoint, so the
       # artifact is the transport. One row per test with cuda_delta_bytes and,
       # because the probe is on, cuda_delta_after_gc_bytes.
       - name: Upload memory probe
-        if: ${{ always() && inputs.memory_probe }}
+        if: ${{ always() && steps.redact.outcome == 'success' && inputs.memory_probe }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: serge-memory-probe-${{ inputs.machine_type }}
@@ -298,7 +318,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload verify result
-        if: ${{ always() }}
+        if: ${{ always() && steps.redact.outcome == 'success' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: serge-verify-result-${{ inputs.machine_type }}

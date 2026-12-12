@@ -58,6 +58,7 @@ import json
 import sys
 import xml.etree.ElementTree as ET
 
+from ..redact import redact
 from .integration_failure_triage import _OOM_PAT, oom_shape
 
 
@@ -496,7 +497,9 @@ def main(argv: list[str] | None = None) -> int:
             machine_type=args.machine_type,
         )
         ok = "fixed"
-    text = json.dumps(verdict, indent=2)
+    # --showlocals puts the failing frames' locals in the tracebacks, including
+    # Hub auth headers; this JSON is uploaded as a public artifact.
+    text = redact(json.dumps(verdict, indent=2))
     if args.out == "-":
         print(text)
     else:
