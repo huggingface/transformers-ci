@@ -298,7 +298,10 @@ jobs:
 
       # The step-output mask covers the log; this covers what gets uploaded.
       # Runs even when an earlier step failed, since the upload steps do too.
+      # The uploads require this step to succeed: if masking fails, nothing is
+      # uploaded rather than unmasked reports.
       - name: Mask credentials in the reports
+        id: redact
         if: ${{ always() }}
         working-directory: /transformers
         run: python3 -m transformersci.redact files reports/*
@@ -307,7 +310,7 @@ jobs:
       # artifact is the transport. One row per test with cuda_delta_bytes and,
       # because the probe is on, cuda_delta_after_gc_bytes.
       - name: Upload memory probe
-        if: ${{ always() && inputs.memory_probe }}
+        if: ${{ always() && steps.redact.outcome == 'success' && inputs.memory_probe }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: serge-memory-probe-${{ inputs.machine_type }}
@@ -315,7 +318,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload verify result
-        if: ${{ always() }}
+        if: ${{ always() && steps.redact.outcome == 'success' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: serge-verify-result-${{ inputs.machine_type }}
