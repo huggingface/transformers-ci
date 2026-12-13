@@ -117,7 +117,15 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
     from tperf.memory.kernel_timeline import write_timeline
 
     if memory:
-        wanted = [f"{d}/{name}" for d in memory.values() for name in MEMORY_FILES]
+        # python.folded is only read to build a Firefox profile for runs that
+        # publish none; next to host.firefox.json.gz it is dead weight (600 MB a
+        # day for gemma3-1b-sliding since 2026-12-10, which evicted the pod).
+        wanted = [
+            f"{d}/{name}"
+            for d in memory.values()
+            for name in MEMORY_FILES
+            if not (name == "python.folded" and f"{d}/{FILENAME}" in files)
+        ]
         root = Path(
             snapshot_download(
                 dataset,

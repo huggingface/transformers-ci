@@ -354,7 +354,7 @@ spec:
         {{- if .Values.traceExporter.benchmarks.enabled }}
         - name: benchmarks
           emptyDir:
-            sizeLimit: 4Gi
+            sizeLimit: {{ .Values.traceExporter.benchmarks.volumeSizeLimit | default "8Gi" }}
         {{- end }}
         - name: src
           emptyDir: {}
