@@ -179,6 +179,8 @@ traceExporter:
     enabled: false
     dataset: hf-internal-testing/transformers-perf
     refreshSeconds: 900
+    # emptyDir for the Hub cache + linked memory reports; the pod is evicted past it.
+    volumeSizeLimit: 8Gi
     # CONNECT proxy for Hub, GitHub and package downloads when public egress is blocked.
     proxy: ""
     # Dedicated allowlisted HTTPS proxy; avoids extending Serge's shared proxy.

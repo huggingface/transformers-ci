@@ -337,6 +337,33 @@ def test_theme_defaults_to_grafana_dark_and_preserves_explicit_light(snapshot):
     assert 'data-theme="dark"' in html
 
 
+def test_folded_stacks_are_skipped_when_a_firefox_profile_is_published(
+    tmp_path, monkeypatch
+):
+    hub = pytest.importorskip("huggingface_hub")
+    firefox = pytest.importorskip("tperf.common.firefox_profile")
+    pytest.importorskip("tperf.memory.kernel_timeline")
+    downloads = []
+    (tmp_path / "hub").mkdir()
+    monkeypatch.setattr(
+        hub,
+        "snapshot_download",
+        lambda repo, **kw: downloads.append(kw) or str(tmp_path / "hub"),
+    )
+    memory = {"new": "memory/2026-12/new", "old": "memory/2026-11/old"}
+    files = {
+        "memory/2026-12/new/python.folded",
+        f"memory/2026-12/new/{firefox.FILENAME}",
+        "memory/2026-11/old/python.folded",
+    }
+    refresh.copy_memory_reports("ds", "rev", memory, tmp_path / "out", files)
+    wanted = downloads[0]["allow_patterns"]
+    # the folded stacks are only fetched for a run that has no Firefox profile
+    assert "memory/2026-12/new/python.folded" not in wanted
+    assert f"memory/2026-12/new/{firefox.FILENAME}" in wanted
+    assert "memory/2026-11/old/python.folded" in wanted
+
+
 def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeypatch):
     hub = pytest.importorskip("huggingface_hub")
     pa = pytest.importorskip("pyarrow")
