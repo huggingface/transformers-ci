@@ -102,8 +102,6 @@ jobs:
             --protocol http \
             --service-name "pytest-observability" \
             --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \
-            --staging-endpoint 10.90.52.50:5317 \
-            --staging-protocol grpc \
             --ping-server || echo "OTEL PING WARNING configure-ci-otel --ping-server is unavailable in this environment"
 
       # tests_fetcher.py computes which tests to run by diffing the current
@@ -301,8 +299,6 @@ jobs:
             --protocol http \
             --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \
             --token "$OTEL_TOKEN" \
-            --staging-endpoint 10.90.52.50:5317 \
-            --staging-protocol grpc \
             -- report-ci-start || echo "OTEL START WARNING report-ci-start is unavailable in this environment"
 
           configure-ci-otel \
@@ -311,8 +307,6 @@ jobs:
             --protocol http \
             --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \
             --token "$OTEL_TOKEN" \
-            --staging-endpoint 10.90.52.50:5317 \
-            --staging-protocol grpc \
             -- make check-code-quality
 
       - name: Save PR number for mlinter review
@@ -418,8 +412,6 @@ jobs:
             --protocol http \
             --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \
             --token "$OTEL_TOKEN" \
-            --staging-endpoint 10.90.52.50:5317 \
-            --staging-protocol grpc \
             -- report-ci-start || echo "OTEL START WARNING report-ci-start is unavailable in this environment"
 
           configure-ci-otel \
@@ -428,8 +420,6 @@ jobs:
             --protocol http \
             --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \
             --token "$OTEL_TOKEN" \
-            --staging-endpoint 10.90.52.50:5317 \
-            --staging-protocol grpc \
             -- make check-repository-consistency
 
       - name: "Test import with all backends (torch + PIL + torchvision)"
