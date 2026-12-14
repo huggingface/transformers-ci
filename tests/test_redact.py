@@ -46,13 +46,13 @@ class RedactTextTest(unittest.TestCase):
         for line in (
             "Authorization: Bearer abc.def.ghi-jkl",
             "{'Authorization': 'token 0123456789abcdef'}",
-            "authorization=Basic dXNlcjpwYXNzd29yZA==",
+            "authorization=Basic dX_FAKE_TOKEN_ALL_IS_WELL==",
         ):
             with self.subTest(line=line):
                 out = r.redact(line, environ={})
                 self.assertIn(r.MASK, out)
                 self.assertNotIn("0123456789abcdef", out)
-                self.assertNotIn("dXNlcjpwYXNzd29yZA==", out)
+                self.assertNotIn("dX_FAKE_TOKEN_ALL_IS_WELL==", out)
                 self.assertNotIn("abc.def.ghi-jkl", out)
 
     def test_url_credentials(self):
