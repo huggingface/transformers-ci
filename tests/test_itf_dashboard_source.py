@@ -279,3 +279,43 @@ def test_mark_dispatched_links_the_open_pr_else_the_task(monkeypatch):
             None,
         ),
     ]
+
+
+def test_mark_remints_an_expired_bearer_once():
+    """The 2026-12-11 nightly: dispatch took 3h44m, so the bearer minted at the
+    start was long expired when the marks were posted, and all ten got 401."""
+    from urllib.error import HTTPError
+
+    seen = []
+
+    def post(serge_url, token, body):
+        seen.append(token)
+        if token == "old":
+            raise HTTPError("u", 401, "Unauthorized", {}, None)
+        return {"done": body["tests"]}
+
+    tests = [f"tests/models/m/test_modeling_m.py::T::t{i}" for i in range(150)]
+    done = ds.mark("http://s", "old", "start", tests, post=post, mint=lambda: "new")
+    assert done == tests
+    assert seen == ["old", "new", "new"]  # second chunk reuses the fresh bearer
+
+
+def test_mark_does_not_retry_a_401_the_fresh_bearer_cannot_fix():
+    from urllib.error import HTTPError
+
+    calls = []
+
+    def post(serge_url, token, body):
+        calls.append(token)
+        raise HTTPError("u", 401, "Unauthorized", {}, None)
+
+    tests = ["tests/models/m/test_modeling_m.py::T::t"]
+    assert (
+        ds.mark("http://s", "old", "start", tests, post=post, mint=lambda: "new") == []
+    )
+    assert calls == ["old", "new"]
+    calls.clear()
+    assert (
+        ds.mark("http://s", "tok", "start", tests, post=post, mint=lambda: None) == []
+    )
+    assert calls == ["tok"]
