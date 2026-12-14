@@ -27,8 +27,7 @@ job, pr, repo) is set up identically to the pytest run that just crashed:
 
     configure-ci-otel --suite "$JOB_NAME" --service-name pytest-observability \\
       --protocol http --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \\
-      --token "$OTEL_TOKEN" --staging-endpoint 10.90.52.50:5317 \\
-      --staging-protocol grpc \\
+      --token "$OTEL_TOKEN" \\
       -- report-ci-failure --crash-log tests_output.txt \\
          --message "pytest-xdist worker crashed (likely OOM)"
 

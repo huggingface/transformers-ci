@@ -131,8 +131,8 @@ jobs:
           mic() {
             configure-ci-otel --suite fast-integration --service-name pytest-observability \
               --protocol http --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \
-              --token "$OTEL_TOKEN" --staging-endpoint 10.90.52.50:5317 \
-              --staging-protocol grpc -- run-model-contracts "$@"
+              --token "$OTEL_TOKEN" \
+              -- run-model-contracts "$@"
           }
           start=$SECONDS
           mic --fixtures-only --fleet control --fleet-revision "$fleet_revision" --variant default \
@@ -420,8 +420,8 @@ jobs:
           mic() {
             configure-ci-otel --suite fast-integration --service-name pytest-observability \
               --protocol http --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \
-              --token "$OTEL_TOKEN" --staging-endpoint 10.90.52.50:5317 \
-              --staging-protocol grpc -- run-model-contracts "$@"
+              --token "$OTEL_TOKEN" \
+              -- run-model-contracts "$@"
           }
           start=$SECONDS
           # The vLLM fleet (huggingface-mic/vllm-fleet, main resolved to a commit), `default` variants.

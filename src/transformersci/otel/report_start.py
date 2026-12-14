@@ -31,8 +31,7 @@ the pytest run that is about to start, as the first step before pytest:
 
     configure-ci-otel --suite "$JOB_NAME" --service-name pytest-observability \\
       --protocol http --otlp-endpoint "$OTEL_EXPORTER_OTLP_ENDPOINT" \\
-      --token "$OTEL_TOKEN" --staging-endpoint 10.90.52.50:5317 \\
-      --staging-protocol grpc \\
+      --token "$OTEL_TOKEN" \\
       -- report-ci-start
 
 It is a no-op (exit 0, a stderr note) when no OTLP endpoint is configured, so it
