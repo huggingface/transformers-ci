@@ -425,6 +425,21 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             },
             trace,
         )
+    from tperf.memory.kernel_timeline import DATA_FILENAME, write_activity
+
+    with gzip.open(report / "device_trace.json.gz", "rt") as trace:
+        activity = json.load(trace)
+    activity["traceEvents"][0]["args"] = {
+        "Hub caller": "org/test",
+        "Hub revision": "abc",
+        "Hub evidence": "custom operator",
+    }
+    activity["kernelProvenance"] = {
+        "attributed_launches": 1,
+        "launches": 1,
+        "loaded": [],
+    }
+    write_activity(activity, report)
     (report / "device_trace_host.json.gz").write_bytes(
         (report / "device_trace.json.gz").read_bytes()
     )
@@ -438,6 +453,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         "data/2026-11/rows.parquet",
         "memory/2026-11/day-22/report.html",
         "memory/2026-11/day-22/kernel-timeline.html",
+        f"memory/2026-11/day-22/{DATA_FILENAME}",
         "memory/2026-11/day-22/host-flamegraph.html",
         "memory/2026-11/day-22/profile.json",
         "memory/2026-11/day-22/gpu_snapshot.pickle.gz",
@@ -447,6 +463,23 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         "memory/2026-11/day-22/python_summary.json",
         "memory/2026-11/not-a-daily-group/report.html",
     ]
+
+    standalone = "memory/2026-11/profile-20261122-gemma-flash"
+    device_dir = root / standalone
+    device_dir.mkdir()
+    profile = json.loads((report / "profile.json").read_text())
+    profile["config"] = {
+        "attn_implementation": "kernels-community/test",
+        "compile_kwargs": {},
+    }
+    profile["device"]["kernel_provenance"] = activity["kernelProvenance"]
+    (device_dir / "profile.json").write_text(json.dumps(profile))
+    (device_dir / "report.html").write_text("device profile")
+    write_activity(activity, device_dir)
+    files.extend(
+        f"{standalone}/{name}"
+        for name in ("profile.json", "report.html", DATA_FILENAME)
+    )
 
     class API:
         def repo_info(self, repo, repo_type):
@@ -464,10 +497,21 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     path = tmp_path / "benchmarks" / "snapshot.json"
     stale = path.parent / "memory" / "day-1"
     stale.mkdir(parents=True)
+    # The previous renderer already processed this exact dataset revision and trace.
+    path.write_text(json.dumps({"dataset": refresh.DATASET, "revision": "rev"}))
+    cached = path.parent / "memory/day-22/kernel-timeline.html"
+    cached.parent.mkdir()
+    refresh.cached_artifact(
+        cached,
+        [report / "device_trace.json.gz"],
+        lambda out: out.write_text("previous timeline"),
+    )
     assert refresh.refresh(path)
     # Only the linked report is fetched, the stale copy is gone
     assert downloads[1]["allow_patterns"] == [
-        f"memory/2026-11/day-22/{name}" for name in refresh.MEMORY_FILES
+        f"{directory}/{name}"
+        for directory in ("memory/2026-11/day-22", standalone)
+        for name in refresh.MEMORY_FILES
     ]
     assert (path.parent / "memory/day-22/report.json").is_file()  # rendered here
     assert not stale.exists()
@@ -476,6 +520,10 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     )
 
     monkeypatch.setenv("TCI_BENCHMARK_SNAPSHOT", str(path))
+    status, overview = page.render("/benchmarks", {})
+    assert status == 200 and "<h2>CUDA profiles</h2>" in overview
+    assert "/benchmarks/memory/profile-20261122-gemma-flash/time.html" in overview
+    assert "kernels-community/test" in overview
     status, html = page.render("/benchmarks/main", {})
     assert status == 200
     assert 'href="/benchmarks/memory/day-22/report.html"' in html
@@ -514,6 +562,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             "/benchmarks/memory/day-22/kernel-timeline.html"
         )
         assert status == 200 and b"GPU 0" in timeline and b"gemm" in timeline
+        assert b"Kernel usage" in timeline and b'"caller":"org/test"' in timeline
         assert headers["Content-Security-Policy"].startswith("sandbox")
         stack_url = "https://transformers-ci.huggingface.cool/benchmarks/memory/day-22/host.firefox.json.gz"
         assert "/from-url/" + quote(stack_url, safe="") + "/flame-graph/" in time_html

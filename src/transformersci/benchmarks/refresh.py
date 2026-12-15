@@ -24,11 +24,14 @@ from pathlib import Path
 LOGGER = logging.getLogger(__name__)
 
 DATASET = "hf-internal-testing/transformers-perf"
+# Bump with changes to the pinned timeline renderer so existing captures are rebuilt once.
+TIMELINE_VERSION = 3
 # Copied as published; report.json is rendered here from the summaries (the site's page around it)
 MEMORY_FILES = (
     "report.html",
     "host-flamegraph.html",
     "kernel-timeline.html",
+    "kernel-activity.json.gz",
     "device_trace.json.gz",
     "device_trace_host.json.gz",
     "host.firefox.json.gz",
@@ -66,7 +69,11 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
         previous = json.loads(path.read_text())
     except (OSError, ValueError):
         previous = {}
-    if previous.get("revision") == revision and previous.get("dataset") == dataset:
+    if (
+        previous.get("revision") == revision
+        and previous.get("dataset") == dataset
+        and previous.get("timeline_version") == TIMELINE_VERSION
+    ):
         return False
     root = Path(
         snapshot_download(
@@ -92,16 +99,49 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
     reports = {m.group(2): m.group(1) for m in map(MEMORY_REPORT.fullmatch, files) if m}
     pages = build(rows("data"), rows("processors"), reports, rows("rustlib"))
     memory = pages.pop("_memory", {})
+    # Standalone device profiles have no timing-series row. Date-prefixed group IDs sort newest first.
+    standalone = sorted(
+        (
+            group
+            for group, directory in reports.items()
+            if re.fullmatch(r"profile-[0-9]{8}-[A-Za-z0-9._-]+", group)
+            and f"{directory}/kernel-activity.json.gz" in files
+            and f"{directory}/profile.json" in files
+        ),
+        reverse=True,
+    )[:14]
+    memory.update((group, reports[group]) for group in standalone)
     payload = finite(
         {
             "dataset": dataset,
             "revision": revision,
+            "timeline_version": TIMELINE_VERSION,
             "updated_at": time.time(),
             "pages": pages,
         }
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     copy_memory_reports(dataset, revision, memory, path.parent / "memory", set(files))
+    profiles = []
+    for group in standalone:
+        profile = json.loads(
+            (path.parent / "memory" / group / "profile.json").read_text()
+        )
+        stats = (profile.get("device") or {}).get("kernel_provenance")
+        if stats:
+            config = profile["config"]
+            profiles.append(
+                {
+                    "group": group,
+                    "model": profile["model_id"],
+                    "attention": config["attn_implementation"],
+                    "compiled": config.get("compile_kwargs") is not None,
+                    "launches": stats["launches"],
+                    "attributed": stats["attributed_launches"],
+                }
+            )
+    if profiles:
+        payload["pages"]["index.html"]["device_profiles"] = profiles
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, allow_nan=False, separators=(",", ":")))
     temp.replace(path)
@@ -114,7 +154,7 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
     from huggingface_hub import snapshot_download
 
     from tperf.common.firefox_profile import FILENAME
-    from tperf.memory.kernel_timeline import write_timeline
+    from tperf.memory.kernel_timeline import DATA_FILENAME, write_timeline
 
     if memory:
         # python.folded is only read to build a Firefox profile for runs that
@@ -137,7 +177,12 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
         for group, directory in memory.items():
             target = dest / group
             target.mkdir(parents=True, exist_ok=True)
-            has_trace = f"{directory}/device_trace.json.gz" in files
+            trace_name = (
+                DATA_FILENAME
+                if f"{directory}/{DATA_FILENAME}" in files
+                else "device_trace.json.gz"
+            )
+            has_trace = f"{directory}/{trace_name}" in files
             for name in MEMORY_FILES:
                 if name == "kernel-timeline.html" and has_trace:
                     continue
@@ -172,11 +217,12 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                 if local:
                     profile_links["firefox_profile"] = local
             if has_trace:
-                trace = root / directory / "device_trace.json.gz"
+                trace = root / directory / trace_name
                 cached_artifact(
                     target / "kernel-timeline.html",
                     [trace],
                     lambda out: write_timeline(trace, out),
+                    version=TIMELINE_VERSION,
                 )
                 profile_links["kernel_timeline"] = "kernel-timeline.html"
             elif f"{directory}/kernel-timeline.html" in files:
@@ -188,11 +234,12 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                 shutil.rmtree(old, ignore_errors=True)
 
 
-def cached_artifact(output, inputs, write):
+def cached_artifact(output, inputs, write, version=None):
     # Hub snapshots link to immutable blobs. Include size/mtime for ordinary local snapshots.
-    signature = json.dumps(
-        [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in inputs]
-    )
+    sources = [
+        (str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in inputs
+    ]
+    signature = json.dumps(sources if version is None else [version, sources])
     stamp = output.with_suffix(output.suffix + ".inputs")
     if output.is_file() and stamp.is_file() and stamp.read_text() == signature:
         return
