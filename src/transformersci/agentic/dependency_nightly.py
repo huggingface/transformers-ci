@@ -428,6 +428,16 @@ class Trial:
     failures: dict[str, str] = dataclasses.field(default_factory=dict)
     preexisting: list[str] = dataclasses.field(default_factory=list)
     detail: str = ""
+    # Test cases that ran (not skipped) and that were skipped, with the new
+    # version. Most model tests are @slow and skip on CPU, so a clean trial
+    # can rest on far fewer tests than its file count suggests.
+    passed: int = 0
+    skipped: int = 0
+
+    def counts(self) -> str:
+        return (
+            f"{self.passed} passed, {self.skipped} skipped, {len(self.failures)} failed"
+        )
 
 
 def _run(cmd, cwd=None, timeout=1800, env=None) -> tuple[int, str]:
@@ -478,6 +488,21 @@ def tests_importing(tests_dir: Path, modules: list[str], cap: int) -> list[str]:
         except OSError:
             continue
     return found[:cap]
+
+
+def junit_counts(xml_text: str) -> tuple[int, int]:
+    """(passed, skipped) test cases in a junit report."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return 0, 0
+    passed = skipped = 0
+    for case in root.iter("testcase"):
+        if case.find("skipped") is not None:
+            skipped += 1
+        elif case.find("failure") is None and case.find("error") is None:
+            passed += 1
+    return passed, skipped
 
 
 def junit_failures(xml_text: str) -> dict[str, str]:
@@ -569,6 +594,11 @@ def run_trial(
         if not tests:
             return Trial("clean", installed=pin, detail="no test imports it directly")
         failures = _pytest(python, wt, work / "new.xml", tests)
+        passed, skipped = junit_counts(
+            (work / "new.xml").read_text(encoding="utf-8", errors="replace")
+            if (work / "new.xml").exists()
+            else ""
+        )
         if failures is None:
             return Trial(
                 "error", installed=pin, tests_run=tests, detail="pytest crashed"
@@ -593,6 +623,8 @@ def run_trial(
             tests_run=tests,
             failures=failures,
             preexisting=preexisting,
+            passed=passed,
+            skipped=skipped,
         )
     finally:
         _run(
@@ -695,8 +727,9 @@ def clean_instruction(cand: Candidate, trial: Trial) -> str:
     if trial.tests_run:
         evidence = (
             f"CI already installed {cand.dep.name} {cand.target} and ran the "
-            f"{len(trial.tests_run)} test file(s) that import it. They pass, so no "
-            "code change is needed."
+            f"{len(trial.tests_run)} test file(s) that import it on CPU "
+            f"({trial.counts()}). Nothing failed, so no code change is needed. "
+            "Give those counts in the PR body."
         )
     else:
         evidence = (
@@ -746,7 +779,7 @@ def trial_context(cand: Candidate, trial: Trial, notes: str) -> str:
         f"Proposed requirement: {cand.new_raw}",
         f"Newest version allowed today: {cand.current or 'none'}",
         f"Proposed version: {cand.target} (uploaded {cand.uploaded:%Y-%m-%d})",
-        f"Tests run: {len(trial.tests_run)} file(s)",
+        f"Tests run: {len(trial.tests_run)} file(s), {trial.counts()}",
     ]
     if trial.failures:
         lines.append(f"\nTests that fail only with {cand.target}:")
@@ -805,7 +838,7 @@ def pr_comment(cand: Candidate, trial: Trial, sha: str) -> str:
         f"{head}.",
         "",
         f"Ran the {len(trial.tests_run)} test file(s) that import "
-        f"{cand.dep.name}, on CPU. A failure counts only when the version allowed "
+        f"{cand.dep.name}, on CPU: {trial.counts()}. A failure counts only when the version allowed "
         "today passes it.",
     ]
     if trial.failures:
@@ -902,6 +935,8 @@ def main(argv: list[str] | None = None) -> int:
         row.status = f"trial {trial.outcome}"
         if trial.outcome == "clean" and not trial.tests_run:
             row.status += " (installs and imports; no test imports it)"
+        elif trial.tests_run:
+            row.status += f" ({trial.counts()})"
         if trial.outcome in ("unresolvable", "error"):
             if trial.detail:
                 row.status += f": {uv_reason(trial.detail)}"

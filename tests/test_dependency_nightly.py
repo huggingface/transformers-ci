@@ -213,3 +213,11 @@ def test_clean_instruction_does_not_claim_tests_that_did_not_run():
     text = dn.clean_instruction(cand, dn.Trial("clean"))
     assert "No test imports it directly" in text
     assert "They pass" not in text
+
+
+def test_junit_counts_separates_skips():
+    xml = """<testsuite>
+      <testcase name="a"/><testcase name="b"><skipped/></testcase>
+      <testcase name="c"><failure message="x"/></testcase></testsuite>"""
+    assert dn.junit_counts(xml) == (1, 1)
+    assert dn.junit_counts("not xml") == (0, 0)
