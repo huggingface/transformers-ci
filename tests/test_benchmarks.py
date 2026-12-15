@@ -425,6 +425,21 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             },
             trace,
         )
+    from tperf.memory.kernel_timeline import DATA_FILENAME, write_activity
+
+    with gzip.open(report / "device_trace.json.gz", "rt") as trace:
+        activity = json.load(trace)
+    activity["traceEvents"][0]["args"] = {
+        "Hub caller": "org/test",
+        "Hub revision": "abc",
+        "Hub evidence": "custom operator",
+    }
+    activity["kernelProvenance"] = {
+        "attributed_launches": 1,
+        "launches": 1,
+        "loaded": [],
+    }
+    write_activity(activity, report)
     (report / "device_trace_host.json.gz").write_bytes(
         (report / "device_trace.json.gz").read_bytes()
     )
@@ -438,6 +453,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         "data/2026-11/rows.parquet",
         "memory/2026-11/day-22/report.html",
         "memory/2026-11/day-22/kernel-timeline.html",
+        f"memory/2026-11/day-22/{DATA_FILENAME}",
         "memory/2026-11/day-22/host-flamegraph.html",
         "memory/2026-11/day-22/profile.json",
         "memory/2026-11/day-22/gpu_snapshot.pickle.gz",
@@ -523,7 +539,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             "/benchmarks/memory/day-22/kernel-timeline.html"
         )
         assert status == 200 and b"GPU 0" in timeline and b"gemm" in timeline
-        assert b"Kernel usage" in timeline and b'"launches":1' in timeline
+        assert b"Kernel usage" in timeline and b'"caller":"org/test"' in timeline
         assert headers["Content-Security-Policy"].startswith("sandbox")
         stack_url = "https://transformers-ci.huggingface.cool/benchmarks/memory/day-22/host.firefox.json.gz"
         assert "/from-url/" + quote(stack_url, safe="") + "/flame-graph/" in time_html

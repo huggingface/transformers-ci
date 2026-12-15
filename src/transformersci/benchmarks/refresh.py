@@ -25,12 +25,13 @@ LOGGER = logging.getLogger(__name__)
 
 DATASET = "hf-internal-testing/transformers-perf"
 # Bump with changes to the pinned timeline renderer so existing captures are rebuilt once.
-TIMELINE_VERSION = 2
+TIMELINE_VERSION = 3
 # Copied as published; report.json is rendered here from the summaries (the site's page around it)
 MEMORY_FILES = (
     "report.html",
     "host-flamegraph.html",
     "kernel-timeline.html",
+    "kernel-activity.json.gz",
     "device_trace.json.gz",
     "device_trace_host.json.gz",
     "host.firefox.json.gz",
@@ -121,7 +122,7 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
     from huggingface_hub import snapshot_download
 
     from tperf.common.firefox_profile import FILENAME
-    from tperf.memory.kernel_timeline import write_timeline
+    from tperf.memory.kernel_timeline import DATA_FILENAME, write_timeline
 
     if memory:
         # python.folded is only read to build a Firefox profile for runs that
@@ -144,7 +145,12 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
         for group, directory in memory.items():
             target = dest / group
             target.mkdir(parents=True, exist_ok=True)
-            has_trace = f"{directory}/device_trace.json.gz" in files
+            trace_name = (
+                DATA_FILENAME
+                if f"{directory}/{DATA_FILENAME}" in files
+                else "device_trace.json.gz"
+            )
+            has_trace = f"{directory}/{trace_name}" in files
             for name in MEMORY_FILES:
                 if name == "kernel-timeline.html" and has_trace:
                     continue
@@ -179,7 +185,7 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                 if local:
                     profile_links["firefox_profile"] = local
             if has_trace:
-                trace = root / directory / "device_trace.json.gz"
+                trace = root / directory / trace_name
                 cached_artifact(
                     target / "kernel-timeline.html",
                     [trace],
