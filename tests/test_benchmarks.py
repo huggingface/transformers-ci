@@ -464,6 +464,15 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     path = tmp_path / "benchmarks" / "snapshot.json"
     stale = path.parent / "memory" / "day-1"
     stale.mkdir(parents=True)
+    # The previous renderer already processed this exact dataset revision and trace.
+    path.write_text(json.dumps({"dataset": refresh.DATASET, "revision": "rev"}))
+    cached = path.parent / "memory/day-22/kernel-timeline.html"
+    cached.parent.mkdir()
+    refresh.cached_artifact(
+        cached,
+        [report / "device_trace.json.gz"],
+        lambda out: out.write_text("previous timeline"),
+    )
     assert refresh.refresh(path)
     # Only the linked report is fetched, the stale copy is gone
     assert downloads[1]["allow_patterns"] == [
@@ -514,6 +523,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
             "/benchmarks/memory/day-22/kernel-timeline.html"
         )
         assert status == 200 and b"GPU 0" in timeline and b"gemm" in timeline
+        assert b"Kernel usage" in timeline and b'"launches":1' in timeline
         assert headers["Content-Security-Policy"].startswith("sandbox")
         stack_url = "https://transformers-ci.huggingface.cool/benchmarks/memory/day-22/host.firefox.json.gz"
         assert "/from-url/" + quote(stack_url, safe="") + "/flame-graph/" in time_html

@@ -24,6 +24,8 @@ from pathlib import Path
 LOGGER = logging.getLogger(__name__)
 
 DATASET = "hf-internal-testing/transformers-perf"
+# Bump with changes to the pinned timeline renderer so existing captures are rebuilt once.
+TIMELINE_VERSION = 2
 # Copied as published; report.json is rendered here from the summaries (the site's page around it)
 MEMORY_FILES = (
     "report.html",
@@ -66,7 +68,11 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
         previous = json.loads(path.read_text())
     except (OSError, ValueError):
         previous = {}
-    if previous.get("revision") == revision and previous.get("dataset") == dataset:
+    if (
+        previous.get("revision") == revision
+        and previous.get("dataset") == dataset
+        and previous.get("timeline_version") == TIMELINE_VERSION
+    ):
         return False
     root = Path(
         snapshot_download(
@@ -96,6 +102,7 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
         {
             "dataset": dataset,
             "revision": revision,
+            "timeline_version": TIMELINE_VERSION,
             "updated_at": time.time(),
             "pages": pages,
         }
@@ -177,6 +184,7 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                     target / "kernel-timeline.html",
                     [trace],
                     lambda out: write_timeline(trace, out),
+                    version=TIMELINE_VERSION,
                 )
                 profile_links["kernel_timeline"] = "kernel-timeline.html"
             elif f"{directory}/kernel-timeline.html" in files:
@@ -188,11 +196,12 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                 shutil.rmtree(old, ignore_errors=True)
 
 
-def cached_artifact(output, inputs, write):
+def cached_artifact(output, inputs, write, version=None):
     # Hub snapshots link to immutable blobs. Include size/mtime for ordinary local snapshots.
-    signature = json.dumps(
-        [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in inputs]
-    )
+    sources = [
+        (str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in inputs
+    ]
+    signature = json.dumps(sources if version is None else [version, sources])
     stamp = output.with_suffix(output.suffix + ".inputs")
     if output.is_file() and stamp.is_file() and stamp.read_text() == signature:
         return
