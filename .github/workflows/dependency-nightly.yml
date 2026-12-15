@@ -1,0 +1,141 @@
+name: Dependency nightly (tested setup.py bumps through Serge)
+
+# Reusable workflow. Finds exact pins and upper bounds in transformers' setup.py
+# that a release at least `cooldown_days` old has outgrown. It tries each bump on
+# this runner and asks Serge to open the PR, then tries the bump again on the PR
+# head and comments the result. See
+# src/transformersci/agentic/dependency_nightly.py for the rules.
+#
+# Called from a nightly caller in the transformers repo, like the
+# integration-failure triage. `vars.*` resolve against the CALLER, so set
+# DEPS_* there.
+#
+# Needs a Serge that accepts `gpu_verify: false` on /tasks. An older one runs
+# GPU verify, finds no failing test to confirm, and opens no PR.
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Target repo (defaults to the calling repo)"
+        type: string
+        default: ""
+      base_ref:
+        description: "Branch the bump PRs start from"
+        type: string
+        default: main
+      serge_url:
+        description: "Serge base URL"
+        type: string
+        default: ""
+      slack_channel:
+        description: "Optional Slack channel for Serge task notifications"
+        type: string
+        default: ""
+      only:
+        description: "Space-separated distribution names to limit tonight's run to"
+        type: string
+        default: ""
+      transformersci_ref:
+        description: "Ref of huggingface/transformers-ci to install the tooling from"
+        type: string
+        default: main
+      dry_run:
+        description: "Try the candidates but do not dispatch to Serge"
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  deps:
+    permissions:
+      contents: read
+      id-token: write
+      # Comment the PR-head trial on Serge's PR.
+      pull-requests: write
+      issues: write
+    runs-on:
+      group: aws-general-8-plus
+    timeout-minutes: 360
+    steps:
+      - name: Check out the target repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repo || github.repository }}
+          ref: ${{ inputs.base_ref || 'main' }}
+          path: target
+          # Full refs: each trial is a worktree of origin/<base_ref> or of a PR head.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Install tooling
+        run: |
+          set -euo pipefail
+          if ! echo "$TRANSFORMERSCI_REF" | grep -qE '^[a-zA-Z0-9/_.-]+$'; then
+            echo "::error::Invalid transformersci_ref format" >&2
+            exit 1
+          fi
+          # uv builds each trial's venv and resolves it with the grace period.
+          pip install uv "transformers-ci[agentic] @ git+https://github.com/huggingface/transformers-ci@${TRANSFORMERSCI_REF}"
+        env:
+          TRANSFORMERSCI_REF: ${{ inputs.transformersci_ref || 'main' }}
+
+      - name: Mint Serge OIDC token
+        id: oidc
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -sS --fail \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=serge" | jq -r .value)
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+            echo "::error::failed to mint OIDC token" >&2
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Find, try and propose bumps
+        run: |
+          set -euo pipefail
+          ARGS=(--transformers-dir target --repo "$TARGET_REPO" --base-ref "$BASE_REF"
+                --serge-url "$SERGE_URL" --report-out deps-report.md
+                --cooldown-days "$DEPS_COOLDOWN_DAYS"
+                --max-bumps "$DEPS_MAX_BUMPS" --max-fix-tasks "$DEPS_MAX_FIX_TASKS"
+                --max-trials "$DEPS_MAX_TRIALS")
+          for name in $ONLY; do ARGS+=(--only "$name"); done
+          if [ -n "$SLACK_CHANNEL" ]; then ARGS+=(--slack-channel "$SLACK_CHANNEL"); fi
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          dependency-nightly "${ARGS[@]}"
+        env:
+          TARGET_REPO: ${{ inputs.repo || github.repository }}
+          BASE_REF: ${{ inputs.base_ref || 'main' }}
+          SERGE_URL: ${{ inputs.serge_url || vars.SERGE_URL || 'https://serge.huggingface.tech' }}
+          SLACK_CHANNEL: ${{ inputs.slack_channel }}
+          ONLY: ${{ inputs.only }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          # 10 = uv's 7-day exclude-newer grace period plus slack for the
+          # internal mirror, so whatever is proposed resolves on every laptop.
+          # Never set it below 7.
+          DEPS_COOLDOWN_DAYS: ${{ vars.DEPS_COOLDOWN_DAYS || '10' }}
+          # Clean bumps are one-line Serge tasks; broken ones are full agent
+          # loops (and the token spend), so they get the smaller cap.
+          DEPS_MAX_BUMPS: ${{ vars.DEPS_MAX_BUMPS || '5' }}
+          DEPS_MAX_FIX_TASKS: ${{ vars.DEPS_MAX_FIX_TASKS || '2' }}
+          DEPS_MAX_TRIALS: ${{ vars.DEPS_MAX_TRIALS || '8' }}
+          SERGE_OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dependency-nightly-report
+          path: deps-report.md
+          retention-days: 30
+          if-no-files-found: warn
