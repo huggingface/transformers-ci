@@ -464,6 +464,23 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         "memory/2026-11/not-a-daily-group/report.html",
     ]
 
+    standalone = "memory/2026-11/profile-20261122-gemma-flash"
+    device_dir = root / standalone
+    device_dir.mkdir()
+    profile = json.loads((report / "profile.json").read_text())
+    profile["config"] = {
+        "attn_implementation": "kernels-community/test",
+        "compile_kwargs": {},
+    }
+    profile["device"]["kernel_provenance"] = activity["kernelProvenance"]
+    (device_dir / "profile.json").write_text(json.dumps(profile))
+    (device_dir / "report.html").write_text("device profile")
+    write_activity(activity, device_dir)
+    files.extend(
+        f"{standalone}/{name}"
+        for name in ("profile.json", "report.html", DATA_FILENAME)
+    )
+
     class API:
         def repo_info(self, repo, repo_type):
             return type("Info", (), {"sha": "rev"})()
@@ -492,7 +509,9 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     assert refresh.refresh(path)
     # Only the linked report is fetched, the stale copy is gone
     assert downloads[1]["allow_patterns"] == [
-        f"memory/2026-11/day-22/{name}" for name in refresh.MEMORY_FILES
+        f"{directory}/{name}"
+        for directory in ("memory/2026-11/day-22", standalone)
+        for name in refresh.MEMORY_FILES
     ]
     assert (path.parent / "memory/day-22/report.json").is_file()  # rendered here
     assert not stale.exists()
@@ -501,6 +520,10 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     )
 
     monkeypatch.setenv("TCI_BENCHMARK_SNAPSHOT", str(path))
+    status, overview = page.render("/benchmarks", {})
+    assert status == 200 and "<h2>CUDA profiles</h2>" in overview
+    assert "/benchmarks/memory/profile-20261122-gemma-flash/time.html" in overview
+    assert "kernels-community/test" in overview
     status, html = page.render("/benchmarks/main", {})
     assert status == 200
     assert 'href="/benchmarks/memory/day-22/report.html"' in html

@@ -99,6 +99,18 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
     reports = {m.group(2): m.group(1) for m in map(MEMORY_REPORT.fullmatch, files) if m}
     pages = build(rows("data"), rows("processors"), reports, rows("rustlib"))
     memory = pages.pop("_memory", {})
+    # Standalone device profiles have no timing-series row. Date-prefixed group IDs sort newest first.
+    standalone = sorted(
+        (
+            group
+            for group, directory in reports.items()
+            if re.fullmatch(r"profile-[0-9]{8}-[A-Za-z0-9._-]+", group)
+            and f"{directory}/kernel-activity.json.gz" in files
+            and f"{directory}/profile.json" in files
+        ),
+        reverse=True,
+    )[:14]
+    memory.update((group, reports[group]) for group in standalone)
     payload = finite(
         {
             "dataset": dataset,
@@ -110,6 +122,26 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     copy_memory_reports(dataset, revision, memory, path.parent / "memory", set(files))
+    profiles = []
+    for group in standalone:
+        profile = json.loads(
+            (path.parent / "memory" / group / "profile.json").read_text()
+        )
+        stats = (profile.get("device") or {}).get("kernel_provenance")
+        if stats:
+            config = profile["config"]
+            profiles.append(
+                {
+                    "group": group,
+                    "model": profile["model_id"],
+                    "attention": config["attn_implementation"],
+                    "compiled": config.get("compile_kwargs") is not None,
+                    "launches": stats["launches"],
+                    "attributed": stats["attributed_launches"],
+                }
+            )
+    if profiles:
+        payload["pages"]["index.html"]["device_profiles"] = profiles
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, allow_nan=False, separators=(",", ":")))
     temp.replace(path)
