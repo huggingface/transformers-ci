@@ -221,3 +221,47 @@ jobs:
           path: triage-report.md
           retention-days: 90
           if-no-files-found: warn
+
+      # Auto-merge sweep over serge PRs labelled `auto-merge-candidate`
+      # (src/transformersci/agentic/auto_merge_sweep.py; plan in
+      # transformers-ci-playbooks docs/plans/serge-auto-merge-2026-12-16.md).
+      # ITF_AUTO_MERGE on the CALLER repo: unset/0 = off, `dry-run` = pin,
+      # disqualify and comment but never merge, `1` = merge. Merging also needs
+      # the merge-only app (ITF_AUTOMERGE_APP_ID var + ITF_AUTOMERGE_APP_KEY
+      # secret, passed by the caller's `secrets: inherit`): the job token
+      # cannot merge, and without the app the sweep refuses mode 1 and runs as
+      # a dry run. Runs even when the triage step failed: the two are independent.
+      - name: Mint auto-merge app token
+        id: automerge_token
+        if: >-
+          always() && !inputs.dry_run && vars.ITF_AUTOMERGE_APP_ID != ''
+          && (vars.ITF_AUTO_MERGE == 'dry-run' || vars.ITF_AUTO_MERGE == '1')
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ITF_AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.ITF_AUTOMERGE_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Auto-merge sweep
+        if: >-
+          always() && !inputs.dry_run
+          && (vars.ITF_AUTO_MERGE == 'dry-run' || vars.ITF_AUTO_MERGE == '1')
+        run: |
+          set -euo pipefail
+          # serge's own shape check, re-run on the merge-time diff. --no-deps:
+          # reviewbot.auto_merge and the two modules it imports are stdlib-only,
+          # and serge's web stack has no business in this job. Kept out of
+          # pyproject: the docs-check extra pins reviewbot at another commit,
+          # and pip refuses two URLs for one package. Bump together with any
+          # serge change to reviewbot/auto_merge.py or expectation_keys.py.
+          pip install --no-deps "reviewbot @ git+https://github.com/huggingface/serge@${SERGE_SHAPE_REF}"
+          itf-auto-merge-sweep --repo "$TRIAGE_REPO" --own-login "$OWN_LOGIN"
+        env:
+          SERGE_SHAPE_REF: 32a4b98f6b228a97bc6215de451fd7c8d036a83c
+          TRIAGE_REPO: ${{ inputs.repo || github.repository }}
+          ITF_AUTO_MERGE: ${{ vars.ITF_AUTO_MERGE }}
+          ITF_AUTO_MERGE_MAX: ${{ vars.ITF_AUTO_MERGE_MAX || '2' }}
+          ITF_AUTOMERGE_TOKEN_KIND: ${{ steps.automerge_token.outputs.token && 'app' || 'job' }}
+          GITHUB_TOKEN: ${{ steps.automerge_token.outputs.token || github.token }}
+          OWN_LOGIN: ${{ steps.automerge_token.outputs.app-slug && format('{0}[bot]', steps.automerge_token.outputs.app-slug) || 'github-actions[bot]' }}

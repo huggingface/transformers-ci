@@ -59,6 +59,7 @@ def build_task_payload(
     notify_task_finished: bool = False,
     test_links: dict[str, list[dict[str, str]]] | None = None,
     reviewers: list[str] | None = None,
+    auto_merge: bool = False,
 ) -> dict:
     """Assemble the ``POST /tasks`` body.
 
@@ -76,7 +77,12 @@ def build_task_payload(
     ``reviewers`` (GitHub logins) are requested on the PR Serge opens. The
     dispatcher decides who is relevant — it is the side that knows *why* these
     tests fail — and Serge only forwards the request, dropping anything
-    malformed. An older Serge ignores the field."""
+    malformed. An older Serge ignores the field.
+
+    ``auto_merge`` asks Serge to consider the PR for auto-merge: Serge checks
+    the patch itself and labels it only when it is a runner-key value update
+    (serge ``reviewbot/auto_merge.py``). Sent only when true, so an older Serge
+    and every non-candidate payload look exactly as before."""
     if existing_pr is not None:
         output: dict = {"mode": "existing_pr", "pr_number": existing_pr}
     else:
@@ -100,6 +106,8 @@ def build_task_payload(
         payload["test_links"] = test_links
     if reviewers:
         payload["reviewers"] = list(reviewers)
+    if auto_merge:
+        payload["auto_merge"] = True
     notifications: dict[str, str | bool] = {
         "pr_created": notify_pr_created,
         "task_finished": notify_task_finished,

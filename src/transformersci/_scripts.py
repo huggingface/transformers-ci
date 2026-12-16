@@ -45,6 +45,7 @@ integration_failure_triage = _needs(
 dashboard_failure_triage = _needs(
     "transformersci.agentic.dashboard_failure_triage:main", "agentic"
 )
+itf_auto_merge_sweep = _needs("transformersci.agentic.auto_merge_sweep:main", "agentic")
 serge_verify_verdict = _needs(
     "transformersci.agentic.serge_verify_verdict:main", "agentic"
 )
