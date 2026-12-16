@@ -766,34 +766,6 @@ def comparisons(data):
 def overview(data, theme="dark"):
     main = data["main"]
     out = f'<section class="card overview-card"><h2>{link(url("main", theme=theme), "Daily main")}</h2><p><span class="headline">{main["series"]}</span> series across {main["days"]} days</p><p>Latest: {esc(main["last_date"] or "No daily runs yet")} · {commit(main["last_commit"])}</p></section>'
-    if profiles := data.get("device_profiles"):
-        rows = []
-        for profile in profiles:
-            group = profile["group"]
-            mode = "Compiled" if profile["compiled"] else "Eager"
-            rows.append(
-                [
-                    link(f"/benchmarks/memory/{group}/time.html", profile["model"]),
-                    esc(profile["attention"]),
-                    mode,
-                    f"{profile['launches']:,}",
-                    f"{profile['attributed']:,}",
-                ]
-            )
-        out += (
-            '<section class="benchmark-group" id="cuda-profiles"><h2>CUDA profiles</h2>'
-        )
-        out += table(
-            [
-                "Model and timeline",
-                "Attention",
-                "Execution",
-                "CUDA launches",
-                "Observed Hub caller",
-            ],
-            rows,
-        )
-        out += "</section>"
     out += '<section class="comparison-list"><h2>Pull requests and benchmark changes</h2><p class="muted">Verdicts describe the latest run. Open a comparison to see every run.</p>'
     if not data["prs"]:
         return out + '<p class="notice">No side-by-side runs yet.</p></section>'
