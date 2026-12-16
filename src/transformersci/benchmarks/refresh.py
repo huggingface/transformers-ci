@@ -99,18 +99,13 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
     reports = {m.group(2): m.group(1) for m in map(MEMORY_REPORT.fullmatch, files) if m}
     pages = build(rows("data"), rows("processors"), reports, rows("rustlib"))
     memory = pages.pop("_memory", {})
-    # Standalone device profiles have no timing-series row. Date-prefixed group IDs sort newest first.
-    standalone = sorted(
-        (
-            group
-            for group, directory in reports.items()
-            if re.fullmatch(r"profile-[0-9]{8}-[A-Za-z0-9._-]+", group)
-            and f"{directory}/kernel-activity.json.gz" in files
-            and f"{directory}/profile.json" in files
-        ),
-        reverse=True,
-    )[:14]
-    memory.update((group, reports[group]) for group in standalone)
+    # A daily profile's extra GPU captures (<group>-gpu-<attn>-<mode>, tperf.daily's GPU_CAPTURES): versions of its
+    # time report's GPU activity
+    memory.update(
+        (capture, reports[capture])
+        for group in list(memory)
+        for capture in gpu_captures(group, reports)
+    )
     payload = finite(
         {
             "dataset": dataset,
@@ -122,30 +117,15 @@ def refresh(path: Path, dataset: str = DATASET) -> bool:
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     copy_memory_reports(dataset, revision, memory, path.parent / "memory", set(files))
-    profiles = []
-    for group in standalone:
-        profile = json.loads(
-            (path.parent / "memory" / group / "profile.json").read_text()
-        )
-        stats = (profile.get("device") or {}).get("kernel_provenance")
-        if stats:
-            config = profile["config"]
-            profiles.append(
-                {
-                    "group": group,
-                    "model": profile["model_id"],
-                    "attention": config["attn_implementation"],
-                    "compiled": config.get("compile_kwargs") is not None,
-                    "launches": stats["launches"],
-                    "attributed": stats["attributed_launches"],
-                }
-            )
-    if profiles:
-        payload["pages"]["index.html"]["device_profiles"] = profiles
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, allow_nan=False, separators=(",", ":")))
     temp.replace(path)
     return True
+
+
+def gpu_captures(group, reports):
+    """The GPU captures published next to a daily profile, in name order."""
+    return sorted(g for g in reports if g.startswith(f"{group}-gpu-"))
 
 
 def copy_memory_reports(dataset, revision, memory, dest, files):
@@ -174,6 +154,7 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                 allow_patterns=wanted,
             )
         )
+        rendered = {}
         for group, directory in memory.items():
             target = dest / group
             target.mkdir(parents=True, exist_ok=True)
@@ -227,7 +208,19 @@ def copy_memory_reports(dataset, revision, memory, dest, files):
                 profile_links["kernel_timeline"] = "kernel-timeline.html"
             elif f"{directory}/kernel-timeline.html" in files:
                 profile_links["kernel_timeline"] = "kernel-timeline.html"
-            render_memory_report(target, profile_links)
+            rendered[group] = profile_links
+        # After every copy: a profile's time report shows its GPU captures (their own timelines, one directory over)
+        for group, profile_links in rendered.items():
+            versions = []
+            for capture in gpu_captures(group, memory):
+                profile_file = dest / capture / "profile.json"
+                if profile_file.is_file():
+                    links = {
+                        key: value if "://" in value else f"../{capture}/{value}"
+                        for key, value in rendered.get(capture, {}).items()
+                    }
+                    versions.append((json.loads(profile_file.read_text()), links))
+            render_memory_report(dest / group, profile_links, versions)
     if dest.is_dir():
         for old in dest.iterdir():
             if old.name not in memory:
@@ -275,7 +268,7 @@ def capture_url(target, name):
     return f"{base}/benchmarks/memory/{target.name}/{name}"
 
 
-def render_memory_report(target, profile_links=None):
+def render_memory_report(target, profile_links=None, gpu_versions=None):
     """report.json ({title, css, body}) for the exporter to put inside the site's
     page, rendered by the pinned transformers-perf from the published summaries:
     no script, every value escaped; and time.json, the time report, the same way,
@@ -315,7 +308,12 @@ def render_memory_report(target, profile_links=None):
             time_links["python_stacks"] = links["python_stacks"]
         time_links.update(profile_links or {})
         temp = target / "time.json.tmp"
-        temp.write_text(json.dumps(render_time_fragment(profile, python, time_links)))
+        fragment = (
+            render_time_fragment(profile, python, time_links, gpu_versions)
+            if gpu_versions
+            else render_time_fragment(profile, python, time_links)
+        )
+        temp.write_text(json.dumps(fragment))
         temp.replace(time_json)
         links["time"] = "time.html"
     elif time_json.exists():

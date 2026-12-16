@@ -464,8 +464,9 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         "memory/2026-11/not-a-daily-group/report.html",
     ]
 
-    standalone = "memory/2026-11/profile-20261122-gemma-flash"
-    device_dir = root / standalone
+    # A GPU capture of the daily profile's scenario in another configuration (tperf.daily's GPU_CAPTURES)
+    capture = "memory/2026-11/day-22-gpu-sdpa-compiled"
+    device_dir = root / capture
     device_dir.mkdir()
     profile = json.loads((report / "profile.json").read_text())
     profile["config"] = {
@@ -477,8 +478,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     (device_dir / "report.html").write_text("device profile")
     write_activity(activity, device_dir)
     files.extend(
-        f"{standalone}/{name}"
-        for name in ("profile.json", "report.html", DATA_FILENAME)
+        f"{capture}/{name}" for name in ("profile.json", "report.html", DATA_FILENAME)
     )
 
     class API:
@@ -510,7 +510,7 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
     # Only the linked report is fetched, the stale copy is gone
     assert downloads[1]["allow_patterns"] == [
         f"{directory}/{name}"
-        for directory in ("memory/2026-11/day-22", standalone)
+        for directory in ("memory/2026-11/day-22", capture)
         for name in refresh.MEMORY_FILES
     ]
     assert (path.parent / "memory/day-22/report.json").is_file()  # rendered here
@@ -521,9 +521,9 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
 
     monkeypatch.setenv("TCI_BENCHMARK_SNAPSHOT", str(path))
     status, overview = page.render("/benchmarks", {})
-    assert status == 200 and "<h2>CUDA profiles</h2>" in overview
-    assert "/benchmarks/memory/profile-20261122-gemma-flash/time.html" in overview
-    assert "kernels-community/test" in overview
+    assert (
+        status == 200 and "CUDA profiles" not in overview
+    )  # captures live in the time report
     status, html = page.render("/benchmarks/main", {})
     assert status == 200
     assert 'href="/benchmarks/memory/day-22/report.html"' in html
@@ -558,6 +558,12 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         from urllib.parse import quote
 
         assert 'src="kernel-timeline.html"' in time_html
+        # GPU activity is the default tab, the capture a version of it with its own timeline
+        assert time_html.index('href="#gpu-activity"') < time_html.index(
+            'href="#host-time"'
+        )
+        assert "kernels-community/test · compiled" in time_html
+        assert 'src="../day-22-gpu-sdpa-compiled/kernel-timeline.html"' in time_html
         status, timeline, kind, headers = page.memory_file(
             "/benchmarks/memory/day-22/kernel-timeline.html"
         )
