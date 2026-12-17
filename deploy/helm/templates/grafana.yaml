@@ -278,6 +278,105 @@ trace-ingest.yaml: |
                   - evaluator:
                       type: lt
                       params: [1]
+
+  # The exporter's run store (the /run test lists, MIC pages, claims) lives on
+  # one PVC. On 2026-12-17 it had been full for about a week: every merge failed
+  # with ENOSPC (swallowed at the time), so runs kept their first partial
+  # snapshot and failing tests vanished from job pages. Warn well before full.
+    - orgId: 1
+      name: trace-exporter-run-store
+      folder: CI Alerts
+      interval: 5m
+      rules:
+        - uid: run-store-disk-low
+          title: Exporter run store volume nearly full
+          condition: C
+          for: 15m
+          noDataState: OK
+          execErrState: Error
+          labels:
+            severity: warning
+            kind: run-store
+          annotations:
+            summary: The trace-exporter run-store volume has under 15% free.
+            description: >
+              Once it fills, run-store merges fail (see
+              pytest_trace_exporter_run_store_write_errors_total) and /run test
+              lists stay partial. Raise traceExporter.runStore.size in
+              dashboard/env/private.yaml (EBS expands online) or lower
+              runStore.retentionDays.
+          data:
+            - refId: A
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: prometheus-infra
+              model:
+                refId: A
+                instant: true
+                editorMode: code
+                expr: min(pytest_trace_exporter_run_store_free_bytes / pytest_trace_exporter_run_store_size_bytes)
+            - refId: B
+              datasourceUid: __expr__
+              model:
+                refId: B
+                type: reduce
+                reducer: last
+                expression: A
+            - refId: C
+              datasourceUid: __expr__
+              model:
+                refId: C
+                type: threshold
+                expression: B
+                conditions:
+                  - evaluator:
+                      type: lt
+                      params: [0.15]
+
+        - uid: run-store-write-failing
+          title: Exporter run store writes failing
+          condition: C
+          for: 0m
+          noDataState: OK
+          execErrState: Error
+          labels:
+            severity: warning
+            kind: run-store
+          annotations:
+            summary: The trace exporter could not save run results in the last 30 minutes.
+            description: >
+              /run test lists for the affected runs are partial until the cause
+              (usually ENOSPC: see the reason label) is fixed and the partial run
+              files are rebuilt. Check `df -h /var/run-store` in the trace-exporter pod.
+          data:
+            - refId: A
+              relativeTimeRange:
+                from: 1800
+                to: 0
+              datasourceUid: prometheus-infra
+              model:
+                refId: A
+                instant: true
+                editorMode: code
+                expr: sum(increase(pytest_trace_exporter_run_store_write_errors_total[30m])) or vector(0)
+            - refId: B
+              datasourceUid: __expr__
+              model:
+                refId: B
+                type: reduce
+                reducer: last
+                expression: A
+            - refId: C
+              datasourceUid: __expr__
+              model:
+                refId: C
+                type: threshold
+                expression: B
+                conditions:
+                  - evaluator:
+                      type: gt
+                      params: [0]
 {{- end }}
 apiVersion: v1
 kind: ConfigMap

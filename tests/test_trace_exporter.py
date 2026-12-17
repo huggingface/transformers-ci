@@ -6,6 +6,7 @@ import json
 import os
 import time
 import urllib.parse
+from collections import Counter
 from unittest.mock import patch
 
 import pytest
@@ -888,6 +889,70 @@ def test_run_store_roundtrip_and_prune(tmp_path) -> None:
     assert trace_exporter.prune_run_store(3600, directory=d) == 0
     assert trace_exporter.prune_run_store(0, directory=d) == 1
     assert trace_exporter.load_run_rows("99:1", directory=d) is None
+
+
+def test_persist_run_rows_counts_a_full_disk_and_drops_its_temp_file(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # 2026-12-17: a full run-store volume failed every merge silently, freezing
+    # runs at a partial early snapshot. A failed write must be counted, logged
+    # and leave no temp file behind.
+    import errno as errno_module
+    import gzip as gzip_module
+
+    d = str(tmp_path)
+    real_open = gzip_module.open
+
+    def full_disk(path, mode="rb", *args, **kwargs):
+        if "w" in mode:
+            real_open(path, mode).close()  # the temp file exists, then the write fails
+            raise OSError(errno_module.ENOSPC, "No space left on device")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(trace_exporter.gzip, "open", full_disk)
+    monkeypatch.setattr(trace_exporter, "_run_store_write_errors", Counter())
+    monkeypatch.setattr(trace_exporter, "_last_run_store_write_error_log", 0.0)
+    row = {
+        "test_nodeid": "t.py::A::test_x",
+        "test_job": "tests_generate",
+        "status_code": "ERROR",
+        "duration_seconds": 1.0,
+        "trace_id": "tr1",
+        "pr": "1",
+    }
+    trace_exporter.persist_run_rows("5:1", [row], directory=d)
+    trace_exporter.persist_run_rows("5:1", [row], directory=d)
+
+    assert trace_exporter._run_store_write_errors == Counter({"ENOSPC": 2})
+    assert [n for n in os.listdir(d) if n.endswith(".tmp")] == []
+    err = capsys.readouterr().err
+    assert err.count("run store write failed (ENOSPC") == 1  # rate-limited
+    monkeypatch.setattr(trace_exporter, "_run_store_dir", lambda: d)
+    lines = trace_exporter._run_store_metric_lines()
+    assert (
+        'pytest_trace_exporter_run_store_write_errors_total{reason="ENOSPC"} 2' in lines
+    )
+    assert any(
+        line.startswith("pytest_trace_exporter_run_store_free_bytes ") for line in lines
+    )
+
+
+def test_prune_run_store_removes_abandoned_temp_files(tmp_path) -> None:
+    d = tmp_path
+    stale = d / "1_1.json.gz.7.tmp"
+    fresh = d / "2_1.json.gz.7.tmp"
+    other = d / "claims.sqlite3"
+    for f in (stale, fresh, other):
+        f.write_bytes(b"x")
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    os.utime(other, (old, old))
+    # 90-day retention keeps every run file; only the abandoned temp file goes.
+    assert trace_exporter.prune_run_store(90 * 86400, directory=str(d)) == 1
+    assert sorted(p.name for p in d.iterdir()) == [
+        "2_1.json.gz.7.tmp",
+        "claims.sqlite3",
+    ]
 
 
 def test_persist_run_rows_merges_shards_across_renders(tmp_path) -> None:
