@@ -1670,6 +1670,113 @@ class DispatchTargetsTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertLessEqual(max_live, 2)
 
+    def test_tracking_issue_updates_before_bounded_dispatch_drains(self):
+        targets = self._targets()
+        writes = []
+
+        def poll(url, token, repo, job_id):
+            if job_id == "first":
+                return {"status": "no_fix", "result": {"message": "No safe change"}}
+            # A retry isn't a terminal result. Only the first row can be
+            # resolved when Serge starts working on the replacement task.
+            if job_id == "second":
+                return {"status": "error", "error": "429 Too Many Requests"}
+            self.assertEqual(len(writes), 1)
+            self.assertIn("No safe change", writes[0])
+            self.assertIn("⏳ running", writes[0])
+            self.assertNotIn("429", writes[0])
+            # GitHub's listing still lags behind the task response.
+            return {"status": "published", "result": {"pr_number": 81}}
+
+        with (
+            patch.dict(
+                os.environ,
+                {"GITHUB_TOKEN": "gh", "SERGE_OIDC_TOKEN": "tok"},
+                clear=True,
+            ),
+            patch.object(itf, "fetch_last_n", return_value={"2026-08-18": {}}),
+            patch.object(itf, "pick_targets", return_value=targets),
+            patch.object(itf, "partition_targets", return_value=(targets, [])),
+            patch.object(itf, "list_recent_pulls", return_value=[]),
+            patch.object(itf, "list_open_pulls", return_value=[]),
+            patch.object(itf, "_find_open_tracking_issue", return_value=None),
+            patch.object(itf, "ensure_tracking_issue", return_value=42),
+            patch.object(itf, "assign_tracking_issue"),
+            patch.object(itf, "close_superseded_tracking_issues"),
+            patch.object(itf, "mint_serge_oidc_token", return_value=None),
+            patch.object(
+                itf,
+                "dispatch_to_serge",
+                side_effect=[
+                    {"id": "first"},
+                    {"id": "second"},
+                    {"id": "retry"},
+                ],
+            ),
+            patch.object(itf, "poll_serge_task", side_effect=poll),
+            patch.object(itf.time, "sleep"),
+            patch.object(
+                itf,
+                "update_issue_body",
+                side_effect=lambda r, n, body, t: writes.append(body) or True,
+            ),
+        ):
+            result = itf.main(
+                [
+                    "--source",
+                    "dataset",
+                    "--no-brackets",
+                    "--attr-window",
+                    "0",
+                    "--no-liveness-check",
+                    "--serge-url",
+                    "http://s",
+                    "--serge-concurrency",
+                    "2",
+                    "--serge-retry-attempts",
+                    "1",
+                ]
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(len(writes), 2)
+        self.assertIn("No safe change", writes[-1])
+        self.assertIn("#81", writes[-1])
+        self.assertIn("retry", writes[-1])
+
+    def test_reconcile_retries_a_failed_live_write_without_repolling(self):
+        targets = self._targets()[:1]
+        fp = itf.target_fingerprint(targets[0])
+        progress = itf._TrackingProgress()
+        progress.record(fp, {"status": "error", "error": "Normalizer rejected patch"})
+        params = {
+            "repo": "o/r",
+            "window": ["2026-08-18"],
+            "run_key": "2026-08-18",
+            "issue_number": 42,
+            "github_token": "gh",
+            "job_ids": {fp: "job"},
+            "serge_url": "http://s",
+            "carry_rows": ["| previous | 1 | #7 | — |"],
+            "deferred": [],
+            "skipped": [{"model": "settled"}],
+        }
+        with (
+            patch.object(itf, "list_open_pulls", return_value=[]),
+            patch.object(itf, "mint_serge_oidc_token", return_value=None),
+            patch.object(itf, "poll_serge_task") as poll,
+            patch.object(itf, "update_issue_body", side_effect=[False, True]) as update,
+        ):
+            progress.refresh(targets, existing_prs={fp: None}, **params)
+            itf.reconcile_tracking_issue(
+                targets, progress=progress, serge_token="tok", **params
+            )
+        poll.assert_not_called()
+        self.assertEqual(update.call_count, 2)
+        for call in update.call_args_list:
+            self.assertIn("Normalizer rejected patch", call.args[2])
+            self.assertIn("#7", call.args[2])
+            self.assertIn("settled", call.args[2])
+
     def test_bounded_dispatch_retries_terminal_rate_limit_error(self):
         target = self._targets()[:1]
         jobs = []
