@@ -21,6 +21,8 @@ contracts = [
 
 agentic = [
   "huggingface_hub>=0.25",
+  # dependency-nightly parses setup.py requirements and PyPI versions.
+  "packaging>=23",
 ]
 # The MCP server for agents (transformers-ci-mcp). mcp 2.x: FastMCP is MCPServer.
 mcp = [
@@ -67,6 +69,7 @@ reviewers = [
 ]
 test = [
   "jsonschema>=4",
+  "packaging>=23",
   "huggingface_hub>=0.25",
   "psutil",
   "PyGithub",
@@ -99,6 +102,7 @@ integration-failure-triage = "transformersci._scripts:integration_failure_triage
 dashboard-failure-triage = "transformersci._scripts:dashboard_failure_triage"
 serge-verify-verdict = "transformersci._scripts:serge_verify_verdict"
 itf-auto-merge-sweep = "transformersci._scripts:itf_auto_merge_sweep"
+dependency-nightly = "transformersci._scripts:dependency_nightly"
 relore-ensure-current = "transformersci.agentic.relore_version:main"
 assign-reviewers = "transformersci._scripts:assign_reviewers"
 docs-check = "transformersci._scripts:docs_check"
