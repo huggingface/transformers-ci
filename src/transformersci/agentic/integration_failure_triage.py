@@ -4736,7 +4736,50 @@ def build_task_payload(
         notify_task_finished=notify_task_finished,
         test_links=pr_evidence.test_links(grafana_url, node_ids),
         reviewers=regression_reviewers(target),
+        auto_merge=auto_merge_requested(target, existing_pr=existing_pr),
     )
+
+
+AUTO_MERGE_OFF = "off"
+AUTO_MERGE_DRY_RUN = "dry-run"
+AUTO_MERGE_ON = "1"
+
+
+def auto_merge_mode() -> str:
+    """``$ITF_AUTO_MERGE``: ``off`` (default), ``dry-run`` or ``1``. Anything
+    unrecognised is ``off``, so a typo can never turn merging on."""
+    raw = (os.environ.get("ITF_AUTO_MERGE") or "").strip().lower()
+    if raw in ("dry-run", "dryrun", "dry_run"):
+        return AUTO_MERGE_DRY_RUN
+    if raw in ("1", "on", "true"):
+        return AUTO_MERGE_ON
+    return AUTO_MERGE_OFF
+
+
+def auto_merge_requested(target: dict | None, *, existing_pr: int | None) -> bool:
+    """Whether to ask Serge to consider this group's PR for auto-merge
+    (docs/plans/serge-auto-merge-2026-12-16.md in transformers-ci-playbooks).
+
+    This side decides what only the triage knows, and Serge then checks the
+    patch. A group qualifies when:
+
+    * auto-merge is not ``off``;
+    * it gets a NEW PR: dedupe already sent it here only if no open serge PR
+      targets its tests, and a follow-up is never re-labelled;
+    * its category is ``output_mismatch`` (:func:`dispatch_category`);
+    * nothing says it is a regression: no bisect culprit (a cluster), no
+      provable pass-then-fail window (``bracket``) and no blamed author. Re-
+      recording the value of a test a recent commit broke would hide the
+      regression, which is the one thing an unreviewed merge must not do."""
+    if target is None or existing_pr is not None:
+        return False
+    if auto_merge_mode() == AUTO_MERGE_OFF:
+        return False
+    if dispatch_category(target) != "output_mismatch":
+        return False
+    if target.get("bracket") or (target.get("cluster") or {}).get("bad_commit"):
+        return False
+    return not regression_reviewers(target)
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
