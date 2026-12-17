@@ -28,20 +28,22 @@ This job replaces it for those dependencies. Each night it:
 2. **Skips what is already proposed.** That means any PR, open or closed, with
    this job's title for the same version, or an open PR from anyone whose title
    names the package next to a bump word.
-3. **Leaves toolchain pins alone.** Members of the ``quality`` extra (ruff, ty,
-   transformers-mlinter and so on) are listed in the report and not sent on.
-   Serge's task image freezes that toolchain, so a patch that moves one fails
-   its own normalize gate. Those pins need a human, then the toolchain image
-   rebuild.
-4. **Tries the rest on this runner,** which can reach PyPI and Serge's task pod
-   cannot. It edits ``setup.py``, regenerates the table, installs the candidate
-   with the same grace period developers have, and runs the tests that import
-   the package. A failure is kept only when the old version passes it.
-5. **Asks Serge for the PR,** with ``gpu_verify: false`` because no failing test
+3. **Tries each one on this runner,** which can reach PyPI and Serge's task pod
+   cannot. It edits ``setup.py``, regenerates the table and installs the
+   candidate. For a library it runs the tests that import the package. For a
+   toolchain pin (the ``quality`` extra: ruff, ty, transformers-mlinter and so
+   on) it runs the repo's checkers instead, the same set as ``make check-repo``.
+   A failure is kept only when the old version passes it.
+4. **Asks Serge for the PR,** with ``gpu_verify: false`` because no failing test
    can confirm a bump, and GPU verify would run the old version anyway. A clean
-   trial becomes a one-line instruction. A broken one carries the failures and
-   the release notes.
-6. **Verifies the PR.** It runs the same trial on the PR head and comments the
+   trial becomes a one-line instruction. A broken library trial carries the
+   failures and the release notes. A toolchain pin is always a pin-only change:
+   Serge's task image holds the old toolchain and cannot run the new one, so
+   when a checker fails the PR says it needs a human to run ``make fix-repo``.
+   Serge's gate checks the image against main's pins only before the patch, so
+   the pin-only patch passes it. After the merge, ``toolchain.yml`` rebuilds the
+   image.
+5. **Verifies the PR.** It runs the same trial on the PR head and comments the
    result. Serge never runs this check itself.
 
 GitHub is the ledger, as for the integration-failure triage: there is no state
@@ -91,6 +93,11 @@ _BUMP_WORDS = ("bump", "upgrade", "update", "pin", "unpin", "relax")
 # Same set as the integration-failure triage reconciler.
 _TERMINAL = {"done", "published", "no_fix", "error", "discarded"}
 _API = "https://api.github.com"
+# An existing transformers label, added to every PR this job opens.
+PR_LABEL = "dependencies"
+# ``make check-repo`` in transformers. Read from its Makefile at run time; this
+# is the fallback when the Makefile cannot be parsed.
+_CHECK_REPO_FALLBACK = "ruff_check,ruff_format,types,modeling_structure"
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +202,9 @@ class Candidate:
     target: Version
     uploaded: datetime.datetime
     new_raw: str
+    # A member of the ``quality`` extra: tried with the repo's checkers, not
+    # its tests, and always sent as a pin-only change.
+    toolchain: bool = False
 
     @property
     def title(self) -> str:
@@ -370,6 +380,24 @@ def comment_on_pr(repo: str, number: int, body: str, token: str | None) -> bool:
             return True
     except urllib.error.URLError as e:
         print(f"  warning: could not comment on #{number}: {e}", flush=True)
+        return False
+
+
+def add_label(repo: str, number: int, label: str, token: str | None) -> bool:
+    if not token or not label:
+        return False
+    url = f"{_API}/repos/{repo}/issues/{number}/labels"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"labels": [label]}).encode("utf-8"),
+        method="POST",
+        headers={**gh_headers(token), "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30):
+            return True
+    except urllib.error.URLError as e:
+        print(f"  warning: could not label #{number}: {e}", flush=True)
         return False
 
 
@@ -579,7 +607,9 @@ def run_trial(
         pin = f"{cand.dep.name}{cand.dep.extras}=={cand.target}"
         uv = ["uv", "pip", "install", "--python", python, "--torch-backend", "cpu"]
         uv += ["--exclude-newer", now.strftime("%Y-%m-%dT%H:%M:%SZ")]
-        rc, out = _run(uv + ["-e", f"{wt}[testing]", pin], timeout=2400)
+        # Checkers import transformers models, hence torch for a toolchain pin.
+        extras = "torch,quality,testing" if cand.toolchain else "testing"
+        rc, out = _run(uv + ["-e", f"{wt}[{extras}]", pin], timeout=2400)
         if rc:
             return Trial("unresolvable", installed=pin, detail=out[-4000:])
         rc, out = _run([python, "-c", "import transformers"], cwd=wt, timeout=300)
@@ -589,6 +619,8 @@ def run_trial(
                 installed=pin,
                 failures={"import transformers": out[-3000:]},
             )
+        if cand.toolchain:
+            return _checker_trial(python, wt, cand, pin, uv)
         modules = import_names(python, cand.dep.name)
         tests = tests_importing(wt / "tests", modules, max_test_files)
         if not tests:
@@ -639,6 +671,85 @@ def run_trial(
             ]
         )
         shutil.rmtree(work, ignore_errors=True)
+
+
+def check_repo_checkers(makefile: str) -> str:
+    """The checker list ``make check-repo`` runs, read from the Makefile so it
+    cannot drift from what CI runs."""
+    defs: dict[str, str] = {}
+    lines = makefile.replace("\\\n", " ").splitlines()
+    for line in lines:
+        m = re.match(r"^([A-Z_]+)\s*:=\s*(.*)$", line)
+        if m:
+            defs[m.group(1)] = m.group(2)
+
+    def expand(text: str, depth: int = 0) -> str:
+        if depth > 5:
+            return text
+        return re.sub(
+            r"\$\(([A-Z_]+)\)",
+            lambda m: expand(defs.get(m.group(1), ""), depth + 1),
+            text,
+        )
+
+    names = [n.strip() for n in expand(defs.get("ALL_CHECKERS", "")).split(",")]
+    names = [n for n in names if n]
+    return ",".join(names) or _CHECK_REPO_FALLBACK
+
+
+def failed_checkers(output: str) -> list[str]:
+    """Names from checkers.py's ``N failed: a, b`` summary line."""
+    m = re.findall(r"^\d+ failed: (.+)$", output, flags=re.M)
+    return [n.strip() for n in m[-1].split(",")] if m else []
+
+
+def _run_checkers(python: str, wt: Path, checkers: str) -> tuple[int, str]:
+    env = {
+        **os.environ,
+        "PATH": f"{Path(python).parent}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PYTHONPATH": "src",
+        # Keep the checkers from installing what they need: the trial compares
+        # two installed versions and nothing else may move.
+        "TRANSFORMERS_SKIP_CHECKER_REQUIREMENTS": "1",
+    }
+    return _run(
+        [python, "utils/checkers.py", checkers, "--keep-going"],
+        cwd=wt,
+        timeout=3600,
+        env=env,
+    )
+
+
+def _checker_trial(python: str, wt: Path, cand: Candidate, pin: str, uv) -> Trial:
+    """Run ``make check-repo``'s checkers with the new tool. A checker counts
+    only when it passes with the version allowed today."""
+    makefile = wt / "Makefile"
+    checkers = check_repo_checkers(makefile.read_text() if makefile.exists() else "")
+    rc, out = _run_checkers(python, wt, checkers)
+    ran = checkers.split(",")
+    if rc == 0:
+        return Trial("clean", installed=pin, tests_run=ran, passed=len(ran))
+    failed = failed_checkers(out)
+    if not failed:
+        return Trial(
+            "error", installed=pin, detail=f"checkers.py exited {rc}:\n{out[-3000:]}"
+        )
+    preexisting: list[str] = []
+    if cand.current is not None:
+        old = f"{cand.dep.name}{cand.dep.extras}=={cand.current}"
+        rc_old, _ = _run(uv + ["--no-deps", old], timeout=1200)
+        if rc_old == 0:
+            _, out_old = _run_checkers(python, wt, ",".join(failed))
+            preexisting = [n for n in failed if n in failed_checkers(out_old)]
+    new = [n for n in failed if n not in preexisting]
+    return Trial(
+        "broken" if new else "clean",
+        installed=pin,
+        tests_run=ran,
+        failures={f"checker {n}": out[-3000:] for n in new},
+        preexisting=preexisting,
+        passed=len(ran) - len(failed),
+    )
 
 
 def uv_reason(output: str, limit: int = 300) -> str:
@@ -724,6 +835,8 @@ def _pytest(python: str, wt: Path, xml: Path, targets: list[str]) -> dict | None
 # Serge
 # ---------------------------------------------------------------------------
 def clean_instruction(cand: Candidate, trial: Trial) -> str:
+    if cand.toolchain:
+        return toolchain_instruction(cand, trial)
     if trial.tests_run:
         evidence = (
             f"CI already installed {cand.dep.name} {cand.target} and ran the "
@@ -738,14 +851,55 @@ def clean_instruction(cand: Candidate, trial: Trial) -> str:
             "in the PR body. Make no code change."
         )
     return (
+        f"{_setup_edit(cand)}\n\n{evidence}\n\n"
+        "In the PR body, give the old and new requirement and say that the "
+        "transformers-ci dependency nightly tested the bump. "
+        f"{_DAILY_CI_NOTE}"
+    )
+
+
+_DAILY_CI_NOTE = (
+    "Also say that the daily CI images install transformers with `-e .[dev]`, "
+    "so a merged bump reaches them at their next rebuild."
+)
+
+
+def _setup_edit(cand: Candidate) -> str:
+    return (
         f'In `setup.py`, change the `_deps` entry `"{cand.dep.raw}"` to '
         f'`"{cand.new_raw}"`. Change only that string and keep any comment on '
         "its line. Make no other edit to `setup.py` and none to any other file: "
         "the normalizer regenerates `src/transformers/dependency_versions_table.py`"
-        " from `setup.py`, so do not edit it by hand.\n\n"
-        f"{evidence}\n\n"
-        "In the PR body, give the old and new requirement and say that the "
-        "transformers-ci dependency nightly tested the bump."
+        " from `setup.py`, so do not edit it by hand."
+    )
+
+
+def toolchain_instruction(cand: Candidate, trial: Trial) -> str:
+    """A toolchain pin is always a pin-only change: the task image runs the old
+    tool, so nothing it could check would tell whether a fix is right."""
+    if trial.failures:
+        names = ", ".join(n.removeprefix("checker ") for n in trial.failures)
+        evidence = (
+            f"CI ran the repo checkers (`make check-repo`) with {cand.dep.name} "
+            f"{cand.target}. These fail with it and pass with "
+            f"{cand.current or 'the current version'}: {names}. Do not try to fix "
+            "them: your environment has the old version, so you cannot check a "
+            "fix. Start the PR body with `⚠️ Needs a human:` and say that someone "
+            f"must run `make fix-repo` with {cand.dep.name} {cand.target} "
+            "installed and push the result to this branch."
+        )
+    else:
+        evidence = (
+            f"CI ran the repo checkers (`make check-repo`) with {cand.dep.name} "
+            f"{cand.target} and all {len(trial.tests_run)} pass, so no code change "
+            "is needed. Say so in the PR body."
+        )
+    return (
+        f"{_setup_edit(cand)}\n\n{evidence}\n\n"
+        f"In the PR body, give the old and new requirement. Say that "
+        f"{cand.dep.name} is part of the `quality` toolchain, so after the merge "
+        "Serge's task image must be rebuilt for the new pin (its toolchain "
+        f"workflow does this). {_DAILY_CI_NOTE}"
     )
 
 
@@ -768,7 +922,8 @@ def broken_instruction(cand: Candidate) -> str:
         f"- If the break is a bug in {cand.dep.name} itself, change nothing and "
         "say so.\n\n"
         "You cannot run the tests with the new version. CI runs them on the PR "
-        "head and comments the result."
+        "head and comments the result.\n\n"
+        f"{_DAILY_CI_NOTE}"
     )
 
 
@@ -827,6 +982,8 @@ def render_report(
 
 
 def pr_comment(cand: Candidate, trial: Trial, sha: str) -> str:
+    if cand.toolchain:
+        return _toolchain_comment(cand, trial, sha)
     head = {
         "clean": "✅ passes",
         "broken": "❌ still fails",
@@ -850,6 +1007,46 @@ def pr_comment(cand: Candidate, trial: Trial, sha: str) -> str:
         lines += ["", f"Also failing with the old version: {len(trial.preexisting)}."]
     if trial.detail and trial.outcome != "clean":
         lines += ["", "```", trial.detail[-1500:], "```"]
+    return "\n".join(lines)
+
+
+def _toolchain_comment(cand: Candidate, trial: Trial, sha: str) -> str:
+    target = trial.installed or cand.new_raw
+    if trial.outcome == "clean":
+        lines = [
+            f"**Dependency nightly:** `{target}` on {sha[:10]} ✅ passes "
+            f"the repo checkers ({len(trial.tests_run)} from `make check-repo`)."
+        ]
+    elif trial.outcome == "broken":
+        names = ", ".join(n.removeprefix("checker ") for n in trial.failures)
+        lines = [
+            f"**Dependency nightly:** `{target}` on {sha[:10]} ⚠️ **needs a "
+            f"human.** These checkers fail with it and pass with the version "
+            f"allowed today: {names}.",
+            "",
+            f"Run `make fix-repo` with `{target}` installed and push the result "
+            "to this branch.",
+            "",
+            "<details><summary>Checker output</summary>",
+            "",
+            "```",
+            next(iter(trial.failures.values()))[-3000:],
+            "```",
+            "</details>",
+        ]
+    else:
+        lines = [
+            f"**Dependency nightly:** `{target}` on {sha[:10]} ⚠️ could not be tried.",
+            "",
+            "```",
+            trial.detail[-1500:],
+            "```",
+        ]
+    if trial.preexisting:
+        lines += [
+            "",
+            f"Also failing with the old version: {', '.join(trial.preexisting)}.",
+        ]
     return "\n".join(lines)
 
 
@@ -904,11 +1101,9 @@ def main(argv: list[str] | None = None) -> int:
         cand = pick_candidate(dep, fetch_releases(dep.name), now, args.cooldown_days)
         if cand is None:
             continue
+        cand.toolchain = dep.key in toolchain
         row = Row(dep.name, dep.raw, cand.new_raw)
         rows.append(row)
-        if dep.key in toolchain:
-            row.status = "toolchain pin: needs a human and an image rebuild"
-            continue
         why = already_proposed(cand, open_pulls, args.repo, gh_token)
         if why:
             row.status = f"skipped, {why}"
@@ -933,7 +1128,25 @@ def main(argv: list[str] | None = None) -> int:
             max_test_files=args.max_test_files,
         )
         row.status = f"trial {trial.outcome}"
-        if trial.outcome == "clean" and not trial.tests_run:
+        if cand.toolchain:
+            row.status = f"toolchain trial {trial.outcome}"
+            if trial.tests_run:
+                row.status += (
+                    f" ({trial.passed}/{len(trial.tests_run)} checkers pass"
+                    + (
+                        ", needs a human: "
+                        + ", ".join(n.removeprefix("checker ") for n in trial.failures)
+                        if trial.failures
+                        else ""
+                    )
+                    + (
+                        f"; already failing: {', '.join(trial.preexisting)}"
+                        if trial.preexisting
+                        else ""
+                    )
+                    + ")"
+                )
+        elif trial.outcome == "clean" and not trial.tests_run:
             row.status += " (installs and imports; no test imports it)"
         elif trial.tests_run:
             row.status += f" ({trial.counts()})"
@@ -941,7 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
             if trial.detail:
                 row.status += f": {uv_reason(trial.detail)}"
             continue
-        if trial.outcome == "clean":
+        if trial.outcome == "clean" or cand.toolchain:
             if bumps >= args.max_bumps:
                 row.status += ", not sent (cap reached)"
                 continue
@@ -1021,6 +1234,7 @@ def reconcile(args, sent, gh_token, serge_token) -> None:
                 continue
             row.link = f"#{number}"
             row.status += ", PR opened"
+            add_label(args.repo, number, PR_LABEL, gh_token)
             rc, _ = _run(
                 [
                     "git",

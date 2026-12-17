@@ -185,7 +185,7 @@ def test_instructions_name_the_exact_edit():
 
 
 def test_report_lists_every_row():
-    rows = [dn.Row("ruff", "ruff==0.14.10", "ruff==0.17.6", "toolchain pin")]
+    rows = [dn.Row("ruff", "ruff==0.14.10", "ruff==0.17.6", "toolchain trial clean")]
     out = dn.render_report(rows, dry_run=True)
     assert "Dry run" in out and "`ruff==0.17.6`" in out
     assert "No pinned" in dn.render_report([], dry_run=False)
@@ -221,3 +221,70 @@ def test_junit_counts_separates_skips():
       <testcase name="c"><failure message="x"/></testcase></testsuite>"""
     assert dn.junit_counts(xml) == (1, 1)
     assert dn.junit_counts("not xml") == (0, 0)
+
+
+MAKEFILE = """\
+STYLE_CHECKERS := ruff_check, ruff_format
+TYPING_CHECKERS := types, modeling_structure
+CODE_QUALITY_CHECKERS := $(TYPING_CHECKERS), $(STYLE_CHECKERS)
+
+REPO_CONSISTENCY_CHECKERS := \\
+\tauto_mappings, \\
+\tdeps_table
+
+ALL_CHECKERS := $(CODE_QUALITY_CHECKERS), $(REPO_CONSISTENCY_CHECKERS)
+"""
+
+
+def test_check_repo_checkers_follows_the_makefile():
+    assert dn.check_repo_checkers(MAKEFILE) == (
+        "types,modeling_structure,ruff_check,ruff_format,auto_mappings,deps_table"
+    )
+    assert dn.check_repo_checkers("") == dn._CHECK_REPO_FALLBACK
+
+
+def test_failed_checkers_reads_the_summary_line():
+    out = "running ruff...\n\n2 failed: ruff_format, modeling_rules_doc\n"
+    assert dn.failed_checkers(out) == ["ruff_format", "modeling_rules_doc"]
+    assert dn.failed_checkers("all good") == []
+
+
+def _toolchain_cand():
+    cand = dn.pick_candidate(_dep("ruff==0.14.10"), [_rel("0.17.6", 30)], NOW, 10)
+    cand.toolchain = True
+    return cand
+
+
+def test_toolchain_bump_is_pin_only_and_flags_a_human():
+    cand = _toolchain_cand()
+    broken = dn.Trial(
+        "broken",
+        tests_run=["ruff_check", "ruff_format"],
+        failures={"checker ruff_format": "x"},
+    )
+    text = dn.clean_instruction(cand, broken)
+    assert '"ruff==0.17.6"' in text and "Do not try to fix" in text
+    assert "⚠️ Needs a human:" in text and "make fix-repo" in text
+    assert "task image must be rebuilt" in text
+    clean = dn.Trial("clean", tests_run=["ruff_check", "ruff_format"], passed=2)
+    text = dn.clean_instruction(cand, clean)
+    assert "Needs a human" not in text and "all 2 pass" in text
+
+
+def test_toolchain_pr_comment_names_the_checkers():
+    cand = _toolchain_cand()
+    trial = dn.Trial(
+        "broken",
+        installed="ruff==0.17.6",
+        tests_run=["ruff_check", "ruff_format"],
+        failures={"checker ruff_format": "would reformat 3 files"},
+    )
+    body = dn.pr_comment(cand, trial, "a" * 40)
+    assert "needs a human" in body and "ruff_format" in body
+    assert "would reformat 3 files" in body
+
+
+def test_every_instruction_mentions_daily_ci():
+    cand = dn.pick_candidate(_dep("diffusers==0.35.2"), [_rel("0.36.0", 30)], NOW, 10)
+    assert "-e .[dev]" in dn.clean_instruction(cand, dn.Trial("clean"))
+    assert "-e .[dev]" in dn.clean_instruction(_toolchain_cand(), dn.Trial("clean"))
