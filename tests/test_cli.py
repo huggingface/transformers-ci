@@ -33,7 +33,10 @@ class ConfigureCiOtelTests(TestCase):
             env, export_traces = cli.prepare_environment(
                 {
                     "GITHUB_ACTIONS": "true",
+                    "GITHUB_EVENT_NAME": "pull_request",
                     "GITHUB_EVENT_PATH": event_file.name,
+                    "GITHUB_WORKFLOW": "PR CI",
+                    "GITHUB_WORKFLOW_REF": "huggingface/transformers/.github/workflows/pr-ci-caller.yml@refs/pull/4321/merge",
                     "GITHUB_JOB": "run_models_gpu",
                     "GITHUB_REF_NAME": "otel-support",
                     "GITHUB_RUN_ATTEMPT": "2",
@@ -54,6 +57,15 @@ class ConfigureCiOtelTests(TestCase):
         )
         self.assertIn("cicd.pipeline.run.id=12345:2", env["OTEL_RESOURCE_ATTRIBUTES"])
         self.assertIn(
+            "transformers.test.ci_github_event=pull_request",
+            env["OTEL_RESOURCE_ATTRIBUTES"].split(","),
+        )
+        self.assertIn(
+            "transformers.test.ci_caller=pr-ci-caller",
+            env["OTEL_RESOURCE_ATTRIBUTES"].split(","),
+        )
+        self.assertNotIn("transformers.test.ci_event=", env["OTEL_RESOURCE_ATTRIBUTES"])
+        self.assertIn(
             "transformers.test.run.id=12345:2", env["OTEL_RESOURCE_ATTRIBUTES"]
         )
         self.assertIn(
@@ -70,6 +82,40 @@ class ConfigureCiOtelTests(TestCase):
             env["OTEL_RESOURCE_ATTRIBUTES"],
         )
         self.assertEqual(env["TRANSFORMERS_TEST_OTEL_RUN_ID"], "12345:2")
+
+    def test_github_trigger_keeps_the_existing_ci_event(self):
+        env, export_traces = cli.prepare_environment(
+            {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_WORKFLOW": "Daily CI / debug",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4317",
+                "OTEL_RESOURCE_ATTRIBUTES": "transformers.test.ci_event=daily",
+            }
+        )
+        self.assertTrue(export_traces)
+        attributes = env["OTEL_RESOURCE_ATTRIBUTES"].split(",")
+        self.assertIn("transformers.test.ci_github_event=workflow_dispatch", attributes)
+        self.assertIn("transformers.test.ci_caller=daily-ci-debug", attributes)
+        self.assertEqual(
+            [
+                item
+                for item in attributes
+                if item.startswith("transformers.test.ci_event=")
+            ],
+            ["transformers.test.ci_event=daily"],
+        )
+
+    def test_ci_origin_defaults_when_no_github_context_is_available(self):
+        for provider, caller in (
+            ("github_actions", "unknown"),
+            ("circleci", "circleci"),
+            ("local", "local"),
+        ):
+            with self.subTest(provider=provider):
+                attributes = cli.build_resource_attributes({}, provider, "tests", None)
+                self.assertIn("transformers.test.ci_github_event=unknown", attributes)
+                self.assertIn(f"transformers.test.ci_caller={caller}", attributes)
 
     def test_prepare_environment_adds_circleci_attributes(self):
         env, export_traces = cli.prepare_environment(
