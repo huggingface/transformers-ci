@@ -468,13 +468,27 @@ class Trial:
         )
 
 
+# A trial installs and imports releases nobody has reviewed: their build
+# hooks and import-time code run in every subprocess. Those get the job's
+# environment minus its credentials, so they cannot write to the repository
+# or mint OIDC tokens for Serge. This is not isolation: a child that reads
+# /proc/$PPID/environ still finds them.
+_CREDENTIAL_ENV = re.compile(r"TOKEN|SECRET|PASSWORD|^ACTIONS_")
+
+
+def scrubbed_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """``env`` (default ``os.environ``) without credential variables."""
+    env = os.environ if env is None else env
+    return {k: v for k, v in env.items() if not _CREDENTIAL_ENV.search(k.upper())}
+
+
 def _run(cmd, cwd=None, timeout=1800, env=None) -> tuple[int, str]:
     print(f"  $ {' '.join(str(c) for c in cmd)}", flush=True)
     try:
         p = subprocess.run(
             cmd,
             cwd=cwd,
-            env=env,
+            env=scrubbed_env(env),
             capture_output=True,
             text=True,
             timeout=timeout,

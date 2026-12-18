@@ -288,3 +288,30 @@ def test_every_instruction_mentions_daily_ci():
     cand = dn.pick_candidate(_dep("diffusers==0.35.2"), [_rel("0.36.0", 30)], NOW, 10)
     assert "-e .[dev]" in dn.clean_instruction(cand, dn.Trial("clean"))
     assert "-e .[dev]" in dn.clean_instruction(_toolchain_cand(), dn.Trial("clean"))
+
+
+def test_trial_subprocesses_get_no_credentials(monkeypatch):
+    for name in (
+        "GITHUB_TOKEN",
+        "SERGE_OIDC_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "ACTIONS_RUNTIME_TOKEN",
+        "ACTIONS_RESULTS_URL",
+    ):
+        monkeypatch.setenv(name, "secret")
+    monkeypatch.setenv("KEEP_ME", "1")
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen.update(kwargs["env"])
+        return dn.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(dn.subprocess, "run", fake_run)
+    dn._run(["true"])
+    assert "secret" not in seen.values()
+    assert seen["KEEP_ME"] == "1" and "PATH" in seen
+
+    seen.clear()
+    dn._run(["true"], env={"GITHUB_TOKEN": "x", "PATH": "/bin"})
+    assert seen == {"PATH": "/bin"}
