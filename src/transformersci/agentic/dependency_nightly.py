@@ -1065,10 +1065,476 @@ def _toolchain_comment(cand: Candidate, trial: Trial, sha: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Phases
+#
+# A trial installs and runs releases nobody has reviewed, so it runs in a job
+# with a read-only token and no OIDC. Writing (Serge, labels, comments) runs
+# in other jobs that never execute third-party code. Those jobs read what a
+# trial job uploaded as untrusted: ``propose`` re-derives every candidate
+# itself and takes only the validated trial result from the plan, and
+# ``comment`` posts only to the PRs ``propose`` recorded.
+#
+#   trial     (read-only)  -> plan.json      candidates, trial results, rows
+#   propose   (writes)     -> state.json     dispatch to Serge, wait, label
+#   pr-trial  (read-only)  -> pr-trials.json the trial again on each PR head
+#   comment   (writes)     -> report         comment each PR, final report
+#
+# ``--phase all`` chains them in one process, through the same JSON.
+# ---------------------------------------------------------------------------
+_OUTCOMES = ("clean", "broken", "unresolvable", "error")
+_CHECKER_KEY = re.compile(r"checker [A-Za-z0-9_]+")
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+class UntrustedInputError(ValueError):
+    """A plan or PR-trial file a read-only job wrote does not hold its shape."""
+
+
+def _str(v, limit: int) -> str:
+    if not isinstance(v, str):
+        raise UntrustedInputError(f"expected a string, got {type(v).__name__}")
+    return v[:limit]
+
+
+def _int(v) -> int:
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        raise UntrustedInputError(f"expected a count, got {v!r}")
+    return v
+
+
+def trial_to_json(t: Trial) -> dict:
+    return dataclasses.asdict(t)
+
+
+def trial_from_json(d) -> Trial:
+    """A Trial from a file a trial job wrote, with every field checked and
+    capped. Only counts and checker names ever reach an instruction."""
+    if not isinstance(d, dict) or d.get("outcome") not in _OUTCOMES:
+        raise UntrustedInputError("not a trial")
+    tests = d.get("tests_run") or []
+    failures = d.get("failures") or {}
+    pre = d.get("preexisting") or []
+    if not (
+        isinstance(tests, list)
+        and isinstance(failures, dict)
+        and isinstance(pre, list)
+        and len(tests) <= 1000
+        and len(failures) <= 200
+        and len(pre) <= 200
+    ):
+        raise UntrustedInputError("trial lists have the wrong shape")
+    return Trial(
+        d["outcome"],
+        installed=_str(d.get("installed", ""), 300),
+        tests_run=[_str(x, 500) for x in tests],
+        failures={_str(k, 500): _str(v, 4000) for k, v in failures.items()},
+        preexisting=[_str(x, 500) for x in pre],
+        detail=_str(d.get("detail", ""), 5000),
+        passed=_int(d.get("passed", 0)),
+        skipped=_int(d.get("skipped", 0)),
+    )
+
+
+def cand_to_json(c: Candidate) -> dict:
+    return {
+        "raw": c.dep.raw,
+        "current": str(c.current) if c.current is not None else None,
+        "target": str(c.target),
+        "uploaded": c.uploaded.isoformat(),
+        "new_raw": c.new_raw,
+        "toolchain": c.toolchain,
+    }
+
+
+def cand_from_json(d: dict) -> Candidate:
+    """Only for state a writing job produced: not validated."""
+    req = Requirement(d["raw"])
+    extras = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
+    return Candidate(
+        Dep(d["raw"], req.name, extras, req.specifier),
+        Version(d["current"]) if d["current"] else None,
+        Version(d["target"]),
+        datetime.datetime.fromisoformat(d["uploaded"]),
+        d["new_raw"],
+        d["toolchain"],
+    )
+
+
+def _rows_from_json(items) -> list[Row]:
+    if not isinstance(items, list) or len(items) > 500:
+        raise UntrustedInputError("rows have the wrong shape")
+    rows = []
+    for r in items:
+        r = r if isinstance(r, dict) else {}
+        rows.append(
+            Row(
+                *(
+                    _str(r.get(k, ""), 2000)
+                    for k in ("name", "raw", "proposal", "status")
+                )
+            )
+        )
+    return rows
+
+
+def _status_of(cand: Candidate, trial: Trial) -> str:
+    status = f"trial {trial.outcome}"
+    if cand.toolchain:
+        status = f"toolchain trial {trial.outcome}"
+        if trial.tests_run:
+            status += (
+                f" ({trial.passed}/{len(trial.tests_run)} checkers pass"
+                + (
+                    ", needs a human: "
+                    + ", ".join(n.removeprefix("checker ") for n in trial.failures)
+                    if trial.failures
+                    else ""
+                )
+                + (
+                    f"; already failing: {', '.join(trial.preexisting)}"
+                    if trial.preexisting
+                    else ""
+                )
+                + ")"
+            )
+    elif trial.outcome == "clean" and not trial.tests_run:
+        status += " (installs and imports; no test imports it)"
+    elif trial.tests_run:
+        status += f" ({trial.counts()})"
+    if trial.outcome in ("unresolvable", "error") and trial.detail:
+        status += f": {uv_reason(trial.detail)}"
+    return status
+
+
+def _sendable(cand: Candidate, trial: Trial) -> str | None:
+    """``bump``, ``fix`` or None: what a trial asks Serge for."""
+    if trial.outcome in ("unresolvable", "error"):
+        return None
+    return "bump" if trial.outcome == "clean" or cand.toolchain else "fix"
+
+
+def _candidates(args, setup_text: str, gh_token: str | None):
+    """(candidate, row) for every dependency with one, and the rows of those
+    already proposed. Reads PyPI and GitHub; runs no third-party code."""
+    deps = [d for d in parse_deps(setup_text) if d.kind]
+    if args.only:
+        wanted = {canonicalize_name(n) for n in args.only}
+        deps = [d for d in deps if d.key in wanted]
+    toolchain = toolchain_names(setup_text)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    open_pulls = list_open_pulls(args.repo, gh_token)
+    rows: list[Row] = []
+    queue: list[tuple[Candidate, Row]] = []
+    for dep in deps:
+        cand = pick_candidate(dep, fetch_releases(dep.name), now, args.cooldown_days)
+        if cand is None:
+            continue
+        cand.toolchain = dep.key in toolchain
+        row = Row(dep.name, dep.raw, cand.new_raw)
+        rows.append(row)
+        why = already_proposed(cand, open_pulls, args.repo, gh_token)
+        if why:
+            row.status = f"skipped, {why}"
+            continue
+        queue.append((cand, row))
+    return rows, queue
+
+
+def trial_phase(args, gh_token: str | None) -> dict:
+    setup_text = (args.transformers_dir / "setup.py").read_text()
+    preflight = grace_period_preflight(
+        args.transformers_dir,
+        f"origin/{args.base_ref}",
+        args.python,
+        args.local_grace_days,
+    )
+    rows, queue = _candidates(args, setup_text, gh_token)
+    tried: list[dict] = []
+    bumps = fixes = trials = 0
+    for cand, row in queue:
+        if trials >= args.max_trials or (
+            bumps >= args.max_bumps and fixes >= args.max_fix_tasks
+        ):
+            row.status = "not tried tonight (cap reached)"
+            continue
+        trials += 1
+        print(f"\n== {cand.dep.name}: {cand.dep.raw} -> {cand.new_raw}", flush=True)
+        trial = run_trial(
+            args.transformers_dir,
+            f"origin/{args.base_ref}",
+            cand,
+            python_version=args.python,
+            max_test_files=args.max_test_files,
+        )
+        row.status = _status_of(cand, trial)
+        kind = _sendable(cand, trial)
+        if kind is None:
+            continue
+        if (kind == "bump" and bumps >= args.max_bumps) or (
+            kind == "fix" and fixes >= args.max_fix_tasks
+        ):
+            row.status += ", not sent (cap reached)"
+            continue
+        bumps += kind == "bump"
+        fixes += kind == "fix"
+        if args.dry_run:
+            row.status += ", would send to Serge"
+        tried.append(
+            {
+                "row": rows.index(row),
+                "name": cand.dep.name,
+                "target": str(cand.target),
+                "trial": trial_to_json(trial),
+            }
+        )
+    return {
+        "preflight": preflight,
+        "rows": [dataclasses.asdict(r) for r in rows],
+        "tried": tried,
+    }
+
+
+def propose_phase(args, plan: dict, gh_token: str | None, serge_token: str) -> dict:
+    """Send each tried candidate to Serge, wait for its PR and label it.
+
+    ``plan`` came from a job that ran unreviewed code: only its trial results
+    are used, after validation. The candidate is derived again here from this
+    job's own checkout and PyPI, and must match the one that was tried."""
+    if not isinstance(plan, dict):
+        raise UntrustedInputError("plan is not an object")
+    rows = _rows_from_json(plan.get("rows"))
+    setup_text = (args.transformers_dir / "setup.py").read_text()
+    _, queue = _candidates(args, setup_text, gh_token)
+    fresh = {(c.dep.key, str(c.target)): c for c, _ in queue}
+    tried = plan.get("tried") or []
+    if not isinstance(tried, list):
+        raise UntrustedInputError("tried is not a list")
+
+    sent: list[tuple[Candidate, int, str]] = []
+    bumps = fixes = 0
+    for item in tried[: args.max_trials]:
+        try:
+            idx = _int(item["row"])
+            row = rows[idx]
+            key = (
+                canonicalize_name(_str(item["name"], 200)),
+                _str(item["target"], 100),
+            )
+            trial = trial_from_json(item["trial"])
+        except (UntrustedInputError, KeyError, IndexError, TypeError) as e:
+            print(f"  skipping a malformed plan entry: {e}", flush=True)
+            continue
+        cand = fresh.get(key)
+        if cand is None:
+            row.status += ", not sent (candidate changed or already proposed)"
+            continue
+        if cand.toolchain and not all(
+            _CHECKER_KEY.fullmatch(k) for k in trial.failures
+        ):
+            row.status += ", not sent (invalid trial result)"
+            continue
+        kind = _sendable(cand, trial)
+        if kind is None:
+            continue
+        if kind == "bump":
+            if bumps >= args.max_bumps:
+                row.status += ", not sent (cap reached)"
+                continue
+            bumps += 1
+            instruction = clean_instruction(cand, trial)
+            context = trial_context(cand, trial, "")
+        else:
+            if fixes >= args.max_fix_tasks:
+                row.status += ", not sent (cap reached)"
+                continue
+            fixes += 1
+            notes = release_notes(cand.dep.name, cand.current, cand.target, gh_token)
+            instruction = broken_instruction(cand)
+            context = trial_context(cand, trial, notes)
+        payload = build_task_payload(
+            args.repo,
+            args.base_ref,
+            instruction,
+            context,
+            cand.title,
+            branch_prefix=f"{BRANCH_PREFIX}/{cand.dep.key}-{cand.target}",
+            slack_channel=args.slack_channel or None,
+        )
+        payload["gpu_verify"] = False
+        try:
+            resp = dispatch_to_serge(
+                args.serge_url, serge_token, payload, timeout=args.serge_timeout
+            )
+        except SergeDispatchError as e:
+            row.status += f", Serge refused: {str(e).splitlines()[0][:160]}"
+            continue
+        job_id = str(resp.get("id") or "")
+        row.status += ", sent to Serge"
+        if job_id:
+            sent.append((cand, idx, job_id))
+
+    opened = wait_for_serge(args, sent, rows, gh_token, serge_token)
+    return {
+        "preflight": plan.get("preflight")
+        if isinstance(plan.get("preflight"), str)
+        else None,
+        "rows": [dataclasses.asdict(r) for r in rows],
+        "opened": opened,
+    }
+
+
+def wait_for_serge(args, sent, rows, gh_token, serge_token) -> list[dict]:
+    """Wait for each task; label every PR it opens. Returns those PRs."""
+    deadline = time.monotonic() + args.reconcile_timeout
+    pending = list(sent)
+    opened: list[dict] = []
+    while pending and time.monotonic() < deadline:
+        time.sleep(60)
+        token = mint_serge_oidc_token() or serge_token
+        for item in list(pending):
+            cand, idx, job_id = item
+            detail = poll_serge_task(args.serge_url, token, args.repo, job_id)
+            status = detail.get("status")
+            if status not in _TERMINAL:
+                continue
+            pending.remove(item)
+            row = rows[idx]
+            result = detail.get("result") or {}
+            number = result.get("pr_number")
+            if status != "published" or not number:
+                row.status += f", Serge: {status}"
+                continue
+            row.link = f"#{number}"
+            row.status += ", PR opened"
+            add_label(args.repo, number, PR_LABEL, gh_token)
+            opened.append({"row": idx, "pr": int(number), "cand": cand_to_json(cand)})
+    for _, idx, _ in pending:
+        rows[idx].status += ", still running at reconcile timeout"
+    return opened
+
+
+def pr_trial_phase(args, state: dict) -> dict:
+    """The same trial on each PR head Serge opened."""
+    results = []
+    for item in state.get("opened") or []:
+        number, cand = item["pr"], cand_from_json(item["cand"])
+        rc, _ = _run(
+            [
+                "git",
+                "-C",
+                str(args.transformers_dir),
+                "fetch",
+                "-q",
+                "origin",
+                f"+refs/pull/{number}/head:refs/remotes/origin/pr/{number}",
+            ],
+            timeout=600,
+        )
+        if rc:
+            results.append({"pr": number, "error": "head fetch failed"})
+            continue
+        ref = f"origin/pr/{number}"
+        _, sha = _run(["git", "-C", str(args.transformers_dir), "rev-parse", ref])
+        trial = run_trial(
+            args.transformers_dir,
+            ref,
+            cand,
+            python_version=args.python,
+            max_test_files=args.max_test_files,
+            edit_setup=False,
+        )
+        results.append(
+            {"pr": number, "sha": sha.strip(), "trial": trial_to_json(trial)}
+        )
+    return {"results": results}
+
+
+def comment_phase(args, state: dict, pr_trials, gh_token: str | None) -> str:
+    """Comment each PR with its head trial and render the night's report.
+
+    ``state`` is this workflow's own; ``pr_trials`` came from a job that ran
+    unreviewed code, so it only fills in PRs ``state`` names."""
+    rows = [Row(**r) for r in state["rows"]]
+    by_pr: dict[int, dict] = {}
+    if isinstance(pr_trials, dict) and isinstance(pr_trials.get("results"), list):
+        for r in pr_trials["results"]:
+            if isinstance(r, dict) and isinstance(r.get("pr"), int):
+                by_pr.setdefault(r["pr"], r)
+    for item in state.get("opened") or []:
+        row, number = rows[item["row"]], item["pr"]
+        cand = cand_from_json(item["cand"])
+        result = by_pr.get(number)
+        if result is None:
+            row.status += ", no PR trial"
+            continue
+        if "error" in result:
+            row.status += ", head fetch failed"
+            continue
+        try:
+            sha = _str(result.get("sha"), 40)
+            if not _SHA.fullmatch(sha):
+                raise UntrustedInputError("not a commit sha")
+            trial = trial_from_json(result.get("trial"))
+        except UntrustedInputError as e:
+            row.status += f", invalid PR trial ({e})"
+            continue
+        row.status += f", PR trial {trial.outcome}"
+        comment_on_pr(args.repo, number, pr_comment(cand, trial, sha), gh_token)
+    return render_report(
+        rows,
+        dry_run=False,
+        preflight=state.get("preflight"),
+        grace_days=args.local_grace_days,
+    )
+
+
+def _plan_report(args, plan: dict) -> str:
+    return render_report(
+        [Row(**r) for r in plan["rows"]],
+        dry_run=args.dry_run,
+        preflight=plan["preflight"],
+        grace_days=args.local_grace_days,
+    )
+
+
+def _roundtrip(obj: dict) -> dict:
+    return json.loads(json.dumps(obj))
+
+
+def _read_json(path: Path | None):
+    if path is None:
+        raise SystemExit("this phase needs its input file")
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_report(args, report: str) -> None:
+    args.report_out.write_text(report)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write(report)
+    print("\n" + report)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dependency-nightly", description=__doc__)
+    ap.add_argument(
+        "--phase",
+        choices=("all", "trial", "propose", "pr-trial", "comment"),
+        default="all",
+        help="one job of the workflow; `all` runs every phase in this process",
+    )
+    ap.add_argument("--plan", type=Path, help="trial writes it, propose reads it")
+    ap.add_argument("--state", type=Path, help="propose writes it, the rest read it")
+    ap.add_argument(
+        "--pr-trials", type=Path, help="pr-trial writes it, comment reads it"
+    )
     ap.add_argument("--transformers-dir", type=Path, required=True)
     ap.add_argument("--repo", default="huggingface/transformers")
     ap.add_argument("--base-ref", default="main")
@@ -1090,197 +1556,38 @@ def main(argv: list[str] | None = None) -> int:
 
     gh_token = os.environ.get("GITHUB_TOKEN")
     serge_token = os.environ.get("SERGE_OIDC_TOKEN") or ""
-    if not args.dry_run and not serge_token:
+    needs_serge = args.phase == "propose" or (args.phase == "all" and not args.dry_run)
+    if needs_serge and not serge_token:
         print("SERGE_OIDC_TOKEN is not set (or pass --dry-run)", file=sys.stderr)
         return 2
 
-    setup_text = (args.transformers_dir / "setup.py").read_text()
-    deps = [d for d in parse_deps(setup_text) if d.kind]
-    if args.only:
-        wanted = {canonicalize_name(n) for n in args.only}
-        deps = [d for d in deps if d.key in wanted]
-    toolchain = toolchain_names(setup_text)
-    now = datetime.datetime.now(datetime.timezone.utc)
-    open_pulls = list_open_pulls(args.repo, gh_token)
-    preflight = grace_period_preflight(
-        args.transformers_dir,
-        f"origin/{args.base_ref}",
-        args.python,
-        args.local_grace_days,
-    )
-
-    rows: list[Row] = []
-    queue: list[tuple[Candidate, Row]] = []
-    for dep in deps:
-        cand = pick_candidate(dep, fetch_releases(dep.name), now, args.cooldown_days)
-        if cand is None:
-            continue
-        cand.toolchain = dep.key in toolchain
-        row = Row(dep.name, dep.raw, cand.new_raw)
-        rows.append(row)
-        why = already_proposed(cand, open_pulls, args.repo, gh_token)
-        if why:
-            row.status = f"skipped, {why}"
-            continue
-        queue.append((cand, row))
-
-    sent: list[tuple[Candidate, Row, str]] = []
-    bumps = fixes = trials = 0
-    for cand, row in queue:
-        if trials >= args.max_trials or (
-            bumps >= args.max_bumps and fixes >= args.max_fix_tasks
-        ):
-            row.status = "not tried tonight (cap reached)"
-            continue
-        trials += 1
-        print(f"\n== {cand.dep.name}: {cand.dep.raw} -> {cand.new_raw}", flush=True)
-        trial = run_trial(
-            args.transformers_dir,
-            f"origin/{args.base_ref}",
-            cand,
-            python_version=args.python,
-            max_test_files=args.max_test_files,
+    if args.phase == "trial":
+        plan = trial_phase(args, gh_token)
+        if args.plan:
+            args.plan.write_text(json.dumps(plan))
+        _write_report(args, _plan_report(args, plan))
+    elif args.phase == "propose":
+        state = propose_phase(args, _read_json(args.plan), gh_token, serge_token)
+        (args.state or Path("deps-state.json")).write_text(json.dumps(state))
+    elif args.phase == "pr-trial":
+        state = _read_json(args.state)
+        (args.pr_trials or Path("deps-pr-trials.json")).write_text(
+            json.dumps(pr_trial_phase(args, state))
         )
-        row.status = f"trial {trial.outcome}"
-        if cand.toolchain:
-            row.status = f"toolchain trial {trial.outcome}"
-            if trial.tests_run:
-                row.status += (
-                    f" ({trial.passed}/{len(trial.tests_run)} checkers pass"
-                    + (
-                        ", needs a human: "
-                        + ", ".join(n.removeprefix("checker ") for n in trial.failures)
-                        if trial.failures
-                        else ""
-                    )
-                    + (
-                        f"; already failing: {', '.join(trial.preexisting)}"
-                        if trial.preexisting
-                        else ""
-                    )
-                    + ")"
-                )
-        elif trial.outcome == "clean" and not trial.tests_run:
-            row.status += " (installs and imports; no test imports it)"
-        elif trial.tests_run:
-            row.status += f" ({trial.counts()})"
-        if trial.outcome in ("unresolvable", "error"):
-            if trial.detail:
-                row.status += f": {uv_reason(trial.detail)}"
-            continue
-        if trial.outcome == "clean" or cand.toolchain:
-            if bumps >= args.max_bumps:
-                row.status += ", not sent (cap reached)"
-                continue
-            bumps += 1
-            instruction, context = (
-                clean_instruction(cand, trial),
-                trial_context(cand, trial, ""),
-            )
-        else:
-            if fixes >= args.max_fix_tasks:
-                row.status += ", not sent (cap reached)"
-                continue
-            fixes += 1
-            notes = release_notes(cand.dep.name, cand.current, cand.target, gh_token)
-            instruction = broken_instruction(cand)
-            context = trial_context(cand, trial, notes)
+    elif args.phase == "comment":
+        state = _read_json(args.state)
+        _write_report(
+            args, comment_phase(args, state, _read_json(args.pr_trials), gh_token)
+        )
+    else:
+        plan = trial_phase(args, gh_token)
         if args.dry_run:
-            row.status += ", would send to Serge"
-            continue
-        payload = build_task_payload(
-            args.repo,
-            args.base_ref,
-            instruction,
-            context,
-            cand.title,
-            branch_prefix=f"{BRANCH_PREFIX}/{cand.dep.key}-{cand.target}",
-            slack_channel=args.slack_channel or None,
-        )
-        payload["gpu_verify"] = False
-        try:
-            resp = dispatch_to_serge(
-                args.serge_url, serge_token, payload, timeout=args.serge_timeout
-            )
-        except SergeDispatchError as e:
-            row.status += f", Serge refused: {str(e).splitlines()[0][:160]}"
-            continue
-        job_id = str(resp.get("id") or "")
-        row.status += ", sent to Serge"
-        if job_id:
-            sent.append((cand, row, job_id))
-
-    reconcile(args, sent, gh_token, serge_token)
-
-    report = render_report(
-        rows,
-        dry_run=args.dry_run,
-        preflight=preflight,
-        grace_days=args.local_grace_days,
-    )
-    args.report_out.write_text(report)
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a", encoding="utf-8") as fh:
-            fh.write(report)
-    print("\n" + report)
+            _write_report(args, _plan_report(args, plan))
+            return 0
+        state = propose_phase(args, _roundtrip(plan), gh_token, serge_token)
+        pr_trials = _roundtrip(pr_trial_phase(args, state))
+        _write_report(args, comment_phase(args, state, pr_trials, gh_token))
     return 0
-
-
-def reconcile(args, sent, gh_token, serge_token) -> None:
-    """Wait for each task, then try the bump on the PR head and comment it."""
-    deadline = time.monotonic() + args.reconcile_timeout
-    pending = list(sent)
-    while pending and time.monotonic() < deadline:
-        time.sleep(60)
-        token = mint_serge_oidc_token() or serge_token
-        for item in list(pending):
-            cand, row, job_id = item
-            detail = poll_serge_task(args.serge_url, token, args.repo, job_id)
-            status = detail.get("status")
-            if status not in _TERMINAL:
-                continue
-            pending.remove(item)
-            result = detail.get("result") or {}
-            number = result.get("pr_number")
-            if status != "published" or not number:
-                row.status += f", Serge: {status}"
-                continue
-            row.link = f"#{number}"
-            row.status += ", PR opened"
-            add_label(args.repo, number, PR_LABEL, gh_token)
-            rc, _ = _run(
-                [
-                    "git",
-                    "-C",
-                    str(args.transformers_dir),
-                    "fetch",
-                    "-q",
-                    "origin",
-                    f"+refs/pull/{number}/head:refs/remotes/origin/pr/{number}",
-                ],
-                timeout=600,
-            )
-            if rc:
-                row.status += ", head fetch failed"
-                continue
-            ref = f"origin/pr/{number}"
-            _, sha = _run(["git", "-C", str(args.transformers_dir), "rev-parse", ref])
-            trial = run_trial(
-                args.transformers_dir,
-                ref,
-                cand,
-                python_version=args.python,
-                max_test_files=args.max_test_files,
-                edit_setup=False,
-            )
-            row.status += f", PR trial {trial.outcome}"
-            comment_on_pr(
-                args.repo, number, pr_comment(cand, trial, sha.strip()), gh_token
-            )
-    for item in pending:
-        row = item[1]
-        row.status += ", still running at reconcile timeout"
 
 
 if __name__ == "__main__":

@@ -6,6 +6,19 @@ name: Dependency nightly (tested setup.py bumps through Serge)
 # head and comments the result. See
 # src/transformersci/agentic/dependency_nightly.py for the rules.
 #
+# A trial installs and runs releases nobody has reviewed, so the work is split
+# by what each job may do:
+#
+#   trial     read-only, no OIDC   runs third-party code  -> plan
+#   propose   OIDC + PR write      dispatches to Serge, labels -> state
+#   pr-trial  read-only, no OIDC   the trial again on each PR head
+#   comment   PR write             comments each PR, final report
+#
+# The writing jobs run no third-party code and treat what a read-only job
+# uploaded as untrusted (see "Phases" in the module). Each downloads by the
+# artifact id a job output names, never by name, because a read-only job can
+# upload an artifact under any name. A dry run stops after `trial`.
+#
 # Called from a nightly caller in the transformers repo, like the
 # integration-failure triage. `vars.*` resolve against the CALLER, so set
 # DEPS_* there.
@@ -47,16 +60,15 @@ on:
 permissions: {}
 
 jobs:
-  deps:
+  trial:
+    # Runs unreviewed releases: a read-only token and no OIDC.
     permissions:
       contents: read
-      id-token: write
-      # Comment the PR-head trial on Serge's PR.
-      pull-requests: write
-      issues: write
     runs-on:
       group: aws-general-8-plus
-    timeout-minutes: 360
+    timeout-minutes: 300
+    outputs:
+      plan: ${{ steps.plan.outputs.artifact-id }}
     steps:
       - name: Check out the target repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,7 +76,6 @@ jobs:
           repository: ${{ inputs.repo || github.repository }}
           ref: ${{ inputs.base_ref || 'main' }}
           path: target
-          # Full refs: each trial is a worktree of origin/<base_ref> or of a PR head.
           fetch-depth: 0
           persist-credentials: false
 
@@ -80,14 +91,105 @@ jobs:
             echo "::error::Invalid transformersci_ref format" >&2
             exit 1
           fi
-          # uv builds each trial's venv and resolves it with the grace period.
           pip install uv "transformers-ci[agentic] @ git+https://github.com/huggingface/transformers-ci@${TRANSFORMERSCI_REF}"
         env:
           TRANSFORMERSCI_REF: ${{ inputs.transformersci_ref || 'main' }}
 
+      - name: Find and try bumps
+        run: |
+          set -euo pipefail
+          ARGS=(--transformers-dir target --repo "$TARGET_REPO" --base-ref "$BASE_REF")
+          ARGS+=(--cooldown-days "$DEPS_COOLDOWN_DAYS" --max-bumps "$DEPS_MAX_BUMPS"
+                 --max-fix-tasks "$DEPS_MAX_FIX_TASKS" --max-trials "$DEPS_MAX_TRIALS")
+          for name in $ONLY; do ARGS+=(--only "$name"); done
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          dependency-nightly --phase trial --plan deps-plan.json \
+            --report-out deps-report.md "${ARGS[@]}"
+        env:
+          TARGET_REPO: ${{ inputs.repo || github.repository }}
+          BASE_REF: ${{ inputs.base_ref || 'main' }}
+          # 10 = uv's 7-day exclude-newer grace period plus slack for the
+          # internal mirror, so whatever is proposed resolves on every laptop.
+          # Never set it below 7.
+          DEPS_COOLDOWN_DAYS: ${{ vars.DEPS_COOLDOWN_DAYS || '10' }}
+          # Clean bumps are one-line Serge tasks; broken ones are full agent
+          # loops (and the token spend), so they get the smaller cap.
+          DEPS_MAX_BUMPS: ${{ vars.DEPS_MAX_BUMPS || '5' }}
+          DEPS_MAX_FIX_TASKS: ${{ vars.DEPS_MAX_FIX_TASKS || '2' }}
+          DEPS_MAX_TRIALS: ${{ vars.DEPS_MAX_TRIALS || '8' }}
+          ONLY: ${{ inputs.only }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          # Read-only: lists PRs and release notes with a higher rate limit.
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Upload deps-plan
+        id: plan
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deps-plan
+          path: deps-plan.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload dependency-nightly-trials
+        id: report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-nightly-trials
+          path: deps-report.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  propose:
+    # Writes, so it runs no third-party code. It derives each candidate again
+    # and takes only validated trial results from the plan.
+    needs: trial
+    if: ${{ !inputs.dry_run && needs.trial.outputs.plan != '' }}
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      state: ${{ steps.state.outputs.artifact-id }}
+    steps:
+      - name: Check out the target repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repo || github.repository }}
+          ref: ${{ inputs.base_ref || 'main' }}
+          path: target
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Install tooling
+        run: |
+          set -euo pipefail
+          if ! echo "$TRANSFORMERSCI_REF" | grep -qE '^[a-zA-Z0-9/_.-]+$'; then
+            echo "::error::Invalid transformersci_ref format" >&2
+            exit 1
+          fi
+          pip install uv "transformers-ci[agentic] @ git+https://github.com/huggingface/transformers-ci@${TRANSFORMERSCI_REF}"
+        env:
+          TRANSFORMERSCI_REF: ${{ inputs.transformersci_ref || 'main' }}
+
+      - name: Download the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.trial.outputs.plan }}
+          path: in
+
       - name: Mint Serge OIDC token
         id: oidc
-        if: ${{ !inputs.dry_run }}
         run: |
           set -euo pipefail
           TOKEN=$(curl -sS --fail \
@@ -100,25 +202,20 @@ jobs:
           echo "::add-mask::$TOKEN"
           echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
 
-      - name: Find, try and propose bumps
+      - name: Ask Serge for the PRs
         run: |
           set -euo pipefail
-          ARGS=(--transformers-dir target --repo "$TARGET_REPO" --base-ref "$BASE_REF"
-                --serge-url "$SERGE_URL" --report-out deps-report.md
-                --cooldown-days "$DEPS_COOLDOWN_DAYS"
-                --max-bumps "$DEPS_MAX_BUMPS" --max-fix-tasks "$DEPS_MAX_FIX_TASKS"
-                --max-trials "$DEPS_MAX_TRIALS")
+          ARGS=(--transformers-dir target --repo "$TARGET_REPO" --base-ref "$BASE_REF")
+          ARGS+=(--cooldown-days "$DEPS_COOLDOWN_DAYS" --max-bumps "$DEPS_MAX_BUMPS"
+                 --max-fix-tasks "$DEPS_MAX_FIX_TASKS" --max-trials "$DEPS_MAX_TRIALS")
           for name in $ONLY; do ARGS+=(--only "$name"); done
+          ARGS+=(--serge-url "$SERGE_URL")
           if [ -n "$SLACK_CHANNEL" ]; then ARGS+=(--slack-channel "$SLACK_CHANNEL"); fi
-          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
-          dependency-nightly "${ARGS[@]}"
+          dependency-nightly --phase propose --plan in/deps-plan.json \
+            --state deps-state.json "${ARGS[@]}"
         env:
           TARGET_REPO: ${{ inputs.repo || github.repository }}
           BASE_REF: ${{ inputs.base_ref || 'main' }}
-          SERGE_URL: ${{ inputs.serge_url || vars.SERGE_URL || 'https://serge.huggingface.tech' }}
-          SLACK_CHANNEL: ${{ inputs.slack_channel }}
-          ONLY: ${{ inputs.only }}
-          DRY_RUN: ${{ inputs.dry_run }}
           # 10 = uv's 7-day exclude-newer grace period plus slack for the
           # internal mirror, so whatever is proposed resolves on every laptop.
           # Never set it below 7.
@@ -128,12 +225,140 @@ jobs:
           DEPS_MAX_BUMPS: ${{ vars.DEPS_MAX_BUMPS || '5' }}
           DEPS_MAX_FIX_TASKS: ${{ vars.DEPS_MAX_FIX_TASKS || '2' }}
           DEPS_MAX_TRIALS: ${{ vars.DEPS_MAX_TRIALS || '8' }}
+          ONLY: ${{ inputs.only }}
+          SERGE_URL: ${{ inputs.serge_url || vars.SERGE_URL || 'https://serge.huggingface.tech' }}
+          SLACK_CHANNEL: ${{ inputs.slack_channel }}
           SERGE_OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
           GITHUB_TOKEN: ${{ github.token }}
 
-      - name: Upload report
+      - name: Upload deps-state
+        id: state
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deps-state
+          path: deps-state.json
+          retention-days: 30
+          if-no-files-found: warn
+
+  pr-trial:
+    # The trial again, on each PR head Serge opened: read-only, no OIDC.
+    needs: propose
+    if: ${{ needs.propose.outputs.state != '' }}
+    permissions:
+      contents: read
+    runs-on:
+      group: aws-general-8-plus
+    timeout-minutes: 300
+    outputs:
+      results: ${{ steps.results.outputs.artifact-id }}
+    steps:
+      - name: Check out the target repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repo || github.repository }}
+          ref: ${{ inputs.base_ref || 'main' }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Install tooling
+        run: |
+          set -euo pipefail
+          if ! echo "$TRANSFORMERSCI_REF" | grep -qE '^[a-zA-Z0-9/_.-]+$'; then
+            echo "::error::Invalid transformersci_ref format" >&2
+            exit 1
+          fi
+          pip install uv "transformers-ci[agentic] @ git+https://github.com/huggingface/transformers-ci@${TRANSFORMERSCI_REF}"
+        env:
+          TRANSFORMERSCI_REF: ${{ inputs.transformersci_ref || 'main' }}
+
+      - name: Download it by id
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.propose.outputs.state }}
+          path: in
+
+      - name: Try each PR head
+        run: |
+          set -euo pipefail
+          ARGS=(--transformers-dir target --repo "$TARGET_REPO" --base-ref "$BASE_REF")
+          dependency-nightly --phase pr-trial --state in/deps-state.json \
+            --pr-trials deps-pr-trials.json "${ARGS[@]}"
+        env:
+          TARGET_REPO: ${{ inputs.repo || github.repository }}
+          BASE_REF: ${{ inputs.base_ref || 'main' }}
+
+      - name: Upload deps-pr-trials
+        id: results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deps-pr-trials
+          path: deps-pr-trials.json
+          retention-days: 30
+          if-no-files-found: warn
+
+  comment:
+    # Writes, so it runs no third-party code. Comments only the PRs `propose`
+    # recorded, with what `pr-trial` found.
+    needs: [propose, pr-trial]
+    if: ${{ !cancelled() && needs.propose.outputs.state != '' }}
+    permissions:
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Install tooling
+        run: |
+          set -euo pipefail
+          if ! echo "$TRANSFORMERSCI_REF" | grep -qE '^[a-zA-Z0-9/_.-]+$'; then
+            echo "::error::Invalid transformersci_ref format" >&2
+            exit 1
+          fi
+          pip install uv "transformers-ci[agentic] @ git+https://github.com/huggingface/transformers-ci@${TRANSFORMERSCI_REF}"
+        env:
+          TRANSFORMERSCI_REF: ${{ inputs.transformersci_ref || 'main' }}
+
+      - name: Download it by id
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.propose.outputs.state }}
+          path: in
+
+      - name: Download the PR trials
+        if: ${{ needs.pr-trial.outputs.results != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pr-trial.outputs.results }}
+          path: in
+
+      - name: Comment and report
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          dependency-nightly --phase comment --transformers-dir target \
+            --repo "$TARGET_REPO" --state in/deps-state.json \
+            --pr-trials in/deps-pr-trials.json --report-out deps-report.md
+        env:
+          TARGET_REPO: ${{ inputs.repo || github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Upload dependency-nightly-report
+        id: report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependency-nightly-report
           path: deps-report.md
