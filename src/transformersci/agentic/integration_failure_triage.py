@@ -75,7 +75,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections.abc import Callable, Iterable
 
 from huggingface_hub import HfApi, hf_hub_download
@@ -4016,6 +4016,83 @@ def close_superseded_tracking_issues(
     return closed
 
 
+@dataclass
+class _TrackingProgress:
+    """One run's terminal outcomes and last successful write, shared across
+    bounded dispatch and the final reconciliation."""
+
+    statuses: dict[str, str] = field(default_factory=dict)
+    details: dict[str, dict] = field(default_factory=dict)
+    published: dict[str, int] = field(default_factory=dict)
+    last_results: dict[str, tuple[int | str, str | None]] | None = None
+
+    def record(self, fp: str, detail: dict) -> bool:
+        if detail["status"] in ("no_fix", "error"):
+            self.statuses[fp] = detail["status"]
+            self.details[fp] = _distill_outcome(detail)
+            return True
+        # Serge includes the PR in /status. No GitHub listing per task;
+        # older responses without a number still reconcile by fingerprint.
+        result = detail.get("result")
+        pr = result.get("pr_number") if isinstance(result, dict) else None
+        if detail["status"] == "published" and type(pr) is int and pr > 0:
+            self.published[fp] = pr
+            return True
+        return False
+
+    def refresh(
+        self,
+        targets: list[dict],
+        *,
+        repo: str,
+        window: list[str],
+        run_key: str,
+        issue_number: int,
+        github_token: str,
+        existing_prs: dict[str, int | None],
+        job_ids: dict[str, str] | None,
+        serge_url: str | None,
+        carry_rows: list[str] | None,
+        deferred: list[dict] | None,
+        skipped: list[dict] | None,
+    ) -> int:
+        # A PR takes precedence over the task status. Compare rows, not
+        # counts: one PR can replace another between two polls.
+        # Include task links: an existing PR may get a follow-up job
+        # after we have already written its PR number.
+        jobs = job_ids or {}
+        results = {
+            fp: (pr or self.statuses[fp], jobs.get(fp))
+            for fp, pr in existing_prs.items()
+            if pr or fp in self.statuses
+        }
+        if results != self.last_results:
+            body = render_tracking_issue_body(
+                targets,
+                window,
+                run_key,
+                existing_prs,
+                self.statuses,
+                self.details,
+                carry_rows,
+                deferred=deferred,
+                skipped=skipped,
+                job_ids=job_ids,
+                serge_url=serge_url,
+                task_repo=repo,
+            )
+            if update_issue_body(repo, issue_number, body, github_token):
+                self.last_results = results
+                linked = sum(1 for pr in existing_prs.values() if pr)
+                print(
+                    f"      tracking issue #{issue_number} refreshed: "
+                    f"{len(results)}/{len(targets)} resolved "
+                    f"({linked} PR, {len(results) - linked} no-fix/error)",
+                    flush=True,
+                )
+        return len(results)
+
+
 def reconcile_tracking_issue(
     targets: list[dict],
     *,
@@ -4033,6 +4110,7 @@ def reconcile_tracking_issue(
     deferred: list[dict] | None = None,
     dispatch_errors: dict[str, str] | None = None,
     skipped: list[dict] | None = None,
+    progress: _TrackingProgress | None = None,
 ) -> dict[str, int | None]:
     """Poll open PRs after dispatch and refresh the tracking-issue table in
     place, so outcomes Serge produces during THIS run show immediately instead
@@ -4060,18 +4138,10 @@ def reconcile_tracking_issue(
     poll_serge = bool(job_ids and serge_url and serge_token)
     total = len(targets)
     deadline = time.monotonic() + timeout_seconds
-    last_key: tuple[int, int] = (-1, -1)
-    existing_prs: dict[str, int | None] = {}
-    statuses: dict[str, str] = {}
-    details: dict[str, dict] = {}
+    progress = progress or _TrackingProgress()
     for fp, reason in (dispatch_errors or {}).items():
-        statuses[fp] = "error"
-        details[fp] = {
-            "reason": reason,
-            "normalizer_error": None,
-            "patch_apply_error": None,
-            "model": None,
-        }
+        progress.statuses[fp] = "error"
+        progress.details[fp] = {"reason": reason}
     print(
         f"      reconciling tracking issue #{issue_number} for up to "
         f"{timeout_seconds}s as Serge runs…",
@@ -4081,52 +4151,37 @@ def reconcile_tracking_issue(
         existing_prs = resolve_existing_prs(
             targets, list_open_pulls(repo, github_token)
         )
+        # A just-published PR may not appear in the open list yet.
+        for fp, number in progress.published.items():
+            if not existing_prs.get(fp):
+                existing_prs[fp] = number
         if poll_serge:
             # Refresh the OIDC bearer (the one minted at start can expire before
             # every task finishes), then poll the still-open groups' status.
             serge_token = mint_serge_oidc_token() or serge_token
             for fp in fingerprints:
-                if existing_prs.get(fp) or statuses.get(fp) in ("no_fix", "error"):
+                if existing_prs.get(fp) or fp in progress.statuses:
                     continue  # already resolved
                 jid = (job_ids or {}).get(fp)
                 if not jid:
                     continue
                 detail = poll_serge_task(serge_url, serge_token, repo, jid)
-                st = detail.get("status") if detail else None
-                if st:
-                    statuses[fp] = str(st)
-                    # Capture the reason + spend for the recap once terminal.
-                    if st in ("no_fix", "error"):
-                        details[fp] = _distill_outcome(detail)
-        linked = sum(1 for v in existing_prs.values() if v)
-        terminal = sum(
-            1
-            for fp in fingerprints
-            if not existing_prs.get(fp) and statuses.get(fp) in ("no_fix", "error")
+                if detail and detail.get("status") in ("no_fix", "error"):
+                    progress.record(fp, detail)
+        resolved = progress.refresh(
+            targets,
+            repo=repo,
+            window=window,
+            run_key=run_key,
+            issue_number=issue_number,
+            github_token=github_token,
+            existing_prs=existing_prs,
+            job_ids=job_ids,
+            serge_url=serge_url,
+            carry_rows=carry_rows,
+            deferred=deferred,
+            skipped=skipped,
         )
-        resolved = linked + terminal
-        if (linked, terminal) != last_key:
-            body = render_tracking_issue_body(
-                targets,
-                window,
-                run_key,
-                existing_prs,
-                statuses,
-                details,
-                carry_rows,
-                deferred=deferred,
-                skipped=skipped,
-                job_ids=job_ids,
-                serge_url=serge_url,
-                task_repo=repo,
-            )
-            update_issue_body(repo, issue_number, body, github_token)
-            print(
-                f"      tracking issue #{issue_number} refreshed: "
-                f"{resolved}/{total} resolved ({linked} PR, {terminal} no-fix/error)",
-                flush=True,
-            )
-            last_key = (linked, terminal)
         remaining = deadline - time.monotonic()
         if resolved >= total or remaining <= 0:
             return existing_prs
@@ -4814,6 +4869,7 @@ def dispatch_targets(
     retry_attempts: int = 0,
     retry_base_seconds: float = 120.0,
     poll_seconds: float = 20.0,
+    on_terminal: Callable[[str, dict, dict[str, str]], None] | None = None,
 ) -> tuple[int, int, dict[str, str], dict[str, str]]:
     """Dispatch one Serge task per failure group — one PR per group — so a
     single run iterates over every group instead of fixing only the first.
@@ -4851,6 +4907,7 @@ def dispatch_targets(
             retry_attempts=retry_attempts,
             retry_base_seconds=retry_base_seconds,
             poll_seconds=poll_seconds,
+            on_terminal=on_terminal,
         )
 
     accepted = failed = 0
@@ -4951,6 +5008,7 @@ def _dispatch_targets_bounded(
     retry_attempts: int,
     retry_base_seconds: float,
     poll_seconds: float,
+    on_terminal: Callable[[str, dict, dict[str, str]], None] | None = None,
 ) -> tuple[int, int, dict[str, str], dict[str, str]]:
     """Dispatch Serge tasks with bounded active jobs and 429 retry/backoff.
 
@@ -4969,6 +5027,12 @@ def _dispatch_targets_bounded(
     dispatch_errors: dict[str, str] = {}
     total = len(targets)
     final: set[str] = set()
+
+    def fail_dispatch(fp: str, reason: str) -> None:
+        dispatch_errors[fp] = reason
+        final.add(fp)
+        if on_terminal:
+            on_terminal(fp, {"status": "error", "error": reason}, job_ids)
 
     print(
         f"      Serge dispatch throttle: max {limit} active task(s), "
@@ -5023,17 +5087,16 @@ def _dispatch_targets_bounded(
                     pending.insert(0, (idx, target, attempt + 1))
                 else:
                     failed += 1
-                    dispatch_errors[fingerprint] = dispatch_failure_reason(e)
-                    final.add(fingerprint)
+                    fail_dispatch(fingerprint, dispatch_failure_reason(e))
                 continue
             job_id = resp.get("id")
             if not job_id:
                 print("        ✗ Serge accepted task without a job id", flush=True)
                 failed += 1
-                dispatch_errors[fingerprint] = (
-                    "Serge accepted the task without a job id, so it cannot be polled"
+                fail_dispatch(
+                    fingerprint,
+                    "Serge accepted the task without a job id, so it cannot be polled",
                 )
-                final.add(fingerprint)
                 continue
             job_id = str(job_id)
             job_ids[fingerprint] = job_id
@@ -5080,6 +5143,8 @@ def _dispatch_targets_bounded(
             else:
                 accepted += 1
                 final.add(fp)
+                if on_terminal:
+                    on_terminal(fp, detail, job_ids)
                 if status == "error":
                     msg = error[:240] if error else "unknown error"
                     print(f"        {item['job_id']} terminal error: {msg}", flush=True)
@@ -5892,7 +5957,7 @@ def main(argv: list[str] | None = None) -> int:
         linked = sum(1 for v in existing_prs.values() if v)
         print(
             f"      tracking issue #{issue_number}; {linked} existing PR(s) linked, "
-            "new PRs link on the next run",
+            "new PRs link as Serge publishes them",
             flush=True,
         )
         # Hand the new issue to a human and retire the ones it supersedes, so the
@@ -5918,6 +5983,28 @@ def main(argv: list[str] | None = None) -> int:
     if page is not None:
         sync_serge_entries(page, recent_pulls, args.serge_url, token)
 
+    progress = _TrackingProgress()
+    tracking = {
+        "repo": args.repo,
+        "window": window,
+        "run_key": run_key,
+        "issue_number": issue_number,
+        "github_token": gh_token,
+        "serge_url": args.serge_url,
+        "carry_rows": carry_rows,
+        "deferred": deferred,
+        "skipped": settled,
+    }
+
+    def on_terminal(fp: str, detail: dict, jobs: dict[str, str]) -> None:
+        if progress.record(fp, detail):
+            progress.refresh(
+                targets,
+                existing_prs=existing_prs | progress.published,
+                job_ids=jobs,
+                **tracking,
+            )
+
     accepted, failed, job_ids, dispatch_errors = dispatch_targets(
         targets,
         repo=args.repo,
@@ -5936,6 +6023,9 @@ def main(argv: list[str] | None = None) -> int:
         retry_attempts=args.serge_retry_attempts,
         retry_base_seconds=args.serge_retry_base_seconds,
         poll_seconds=args.serge_poll_seconds,
+        on_terminal=on_terminal
+        if issue_number is not None and gh_token and args.reconcile_timeout > 0
+        else None,
     )
     print(
         f"      dispatched {accepted}/{len(targets)} group(s) to Serge"
@@ -5954,19 +6044,12 @@ def main(argv: list[str] | None = None) -> int:
     if accepted or dispatch_errors:
         reconcile_tracking_issue(
             targets,
-            repo=args.repo,
-            window=window,
-            run_key=run_key,
-            issue_number=issue_number,
-            github_token=gh_token,
             job_ids=job_ids,
-            serge_url=args.serge_url,
             serge_token=token,
             timeout_seconds=args.reconcile_timeout,
-            carry_rows=carry_rows,
-            deferred=deferred,
             dispatch_errors=dispatch_errors,
-            skipped=settled,
+            progress=progress,
+            **tracking,
         )
     # Surface a hard failure only when we had work but landed nothing.
     return 1 if accepted == 0 else 0
