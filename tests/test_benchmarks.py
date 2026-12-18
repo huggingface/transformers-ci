@@ -635,3 +635,64 @@ def test_memory_reports_are_copied_linked_and_served_sandboxed(tmp_path, monkeyp
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+SERVE_PROFILE = {
+    "model_id": "Qwen/Qwen3-1.7B",
+    "commit_id": "bf24d72bac06bfc853f12117e27c45e99627cec6",
+    "kind": "serve",
+    "serve": {"scenario": "chat", "conversations": 3, "turns": 8},
+    "error": None,
+    "marks": [],
+}
+EMPTY_GPU_SUMMARY = {
+    "events": 0,
+    "truncated": False,
+    "time_axis": False,
+    "x": [],
+    "allocated": [],
+    "reserved": [],
+    "by_category": {
+        "weights & buffers": [],
+        "KV cache": [],
+        "compile & CUDA graphs": [],
+        "activations & temporaries": [],
+        "before recording": [],
+    },
+    "peak_bytes": 0,
+    "peak_x": None,
+    "peak_by_category": {},
+    "peak_sites": [],
+    "phases": [],
+    "baseline_bytes": 0,
+}
+PYTHON_SUMMARY = {
+    "rate": 100,
+    "samples": 0,
+    "seconds": 0.0,
+    "groups": [],
+    "wall_s": 1.0,
+    "native": False,
+    "serve": True,
+}
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_serve_memory_report_follows_its_recordings(tmp_path, recorded):
+    """A serve run is a memory report only when it recorded the GPU or the host
+    (transformers-perf 07b0eb1); before, every serve page said it had no memory
+    pass, even next to a published host flamegraph."""
+    report = pytest.importorskip("tperf.memory.report")
+    if not hasattr(report, "has_memory"):
+        pytest.skip("transformers-perf before 07b0eb1")
+    (tmp_path / "profile.json").write_text(json.dumps(SERVE_PROFILE))
+    (tmp_path / "python_summary.json").write_text(json.dumps(PYTHON_SUMMARY))
+    if recorded:
+        (tmp_path / "gpu_summary.json").write_text(json.dumps(EMPTY_GPU_SUMMARY))
+        (tmp_path / "gpu_snapshot.pickle.gz").write_bytes(b"")
+    refresh.render_memory_report(tmp_path)
+    body = json.loads((tmp_path / "report.json").read_text())["body"]
+    time_body = json.loads((tmp_path / "time.json").read_text())["body"]
+    assert ("no memory pass" in body) is not recorded
+    assert ("memory-viz.html" in body) is recorded
+    assert ("report.html" in time_body) is recorded
