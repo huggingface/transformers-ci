@@ -301,9 +301,12 @@ def render_memory_report(target, profile_links=None, gpu_versions=None):
     if (
         python is not None or profile.get("device")
     ) and render_time_fragment is not None:
-        # a serve run (tperf.serve.report) has no memory pass to link back to
-        serve = profile.get("kind") == "serve"
-        time_links = {} if serve else {"memory": "report.html"}
+        # a whole-program run (serve, processors) has a memory page only when it
+        # recorded the GPU or the host (transformers-perf 07b0eb1); the same rule
+        # as tperf's own time_report_page
+        whole = profile.get("kind") in ("serve", "processors")
+        recorded = gpu is not None or host is not None
+        time_links = {"memory": "report.html"} if recorded or not whole else {}
         if "python_stacks" in links:
             time_links["python_stacks"] = links["python_stacks"]
         time_links.update(profile_links or {})
