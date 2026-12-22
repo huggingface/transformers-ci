@@ -147,34 +147,6 @@ jobs:
         working-directory: /transformers
         run: mkdir -p reports && rm -f reports/*.xml
 
-      # A verify-only pytest plugin that makes the ACTUAL output visible to serge.
-      # torch.testing.assert_close prints only diff STATS, never the actual tensor,
-      # so for stale-logits test failures the LLM has nothing to rewrite the
-      # expected values from. Raising torch's print threshold + running pytest with
-      # --showlocals dumps the failing frame's locals (incl. the actual output) IN
-      # FULL into the traceback longrepr — which is what serge reads (JUnit
-      # <failure> body). Loaded via `-p serge_showlocals` (a root conftest.py would
-      # clobber transformers' own).
-      - name: Install serge showlocals plugin
-        run: |
-          cat > /tmp/serge_showlocals.py <<'PLUGIN'
-          import torch
-
-          def pytest_configure(config):
-              # threshold: print tensors up to 10k elements in full (no `[…]`);
-              # sci_mode off + fixed precision so values are copy-pasteable.
-              torch.set_printoptions(
-                  threshold=10_000, precision=6, sci_mode=False, linewidth=200
-              )
-              # Collapse nn.Module reprs to one line. --showlocals otherwise dumps
-              # the ENTIRE model (~150KB for a big model) as a local, which crowds
-              # out the actual/expected tensors within serge's REPRODUCE_TB_CHARS
-              # budget (the tensors get tail-truncated away). The model structure is
-              # noise for fixing a stale-expectation assertion; the tensors are the
-              # signal. Verify pod is ephemeral, so monkeypatching the repr is safe.
-              torch.nn.Module.__repr__ = lambda self: f"<{type(self).__name__}>"
-          PLUGIN
-
       # ---- Baseline: pre-patch tree. Targeted tests must be RED here. ----
       - name: Checkout baseline tree
         working-directory: /transformers
@@ -192,15 +164,16 @@ jobs:
           PYTEST_RESOURCE_GC_PROBE: ${{ inputs.memory_probe && '1' || '' }}
         run: |
           # -vv: disables pytest's assertion-diff truncation ("Diff is N characters
-          # long"). --showlocals + the serge_showlocals plugin: dump the failing
-          # frame's locals (incl. the actual output tensor, in full) into the
-          # traceback so serge can reconstruct stale expected values. Both land in
+          # long"). --showlocals + the serge_showlocals plugin (shipped with the
+          # verdict tool): dump the failing frame's locals and the exact values
+          # torch.testing.assert_close compared into the traceback, so serge can
+          # reconstruct stale expected values. Both land in
           # each baseline_<i>.xml, which serge seeds into the fix prompt.
           # Loop VERIFY_RUNS times (fresh process each) so a flaky pass can't
           # sneak past the baseline-red guard — the verdict requires every run red.
           for i in $(seq 1 "$VERIFY_RUNS"); do
             # shellcheck disable=SC2086  # $nodeids is a space-separated list of pytest args — must word-split
-            PYTHONPATH=/tmp python3 -m pytest -p serge_showlocals --showlocals \
+            python3 -m pytest -p transformersci.agentic.serge_showlocals --showlocals \
               -rsfE -vv --junitxml="reports/baseline_${i}.xml" $nodeids || true
           done
 
@@ -238,7 +211,7 @@ jobs:
           # fixed if every run is green, so a flaky pass can't be mistaken for a fix.
           for i in $(seq 1 "$VERIFY_RUNS"); do
             # shellcheck disable=SC2086  # $nodeids is a space-separated list of pytest args — must word-split
-            PYTHONPATH=/tmp python3 -m pytest -p serge_showlocals --showlocals \
+            python3 -m pytest -p transformersci.agentic.serge_showlocals --showlocals \
               -rsfE -vv --junitxml="reports/patched_${i}.xml" $nodeids || true
           done
 

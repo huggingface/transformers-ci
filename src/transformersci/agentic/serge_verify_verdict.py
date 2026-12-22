@@ -148,11 +148,14 @@ def _detail(el: ET.Element) -> str:
     """The failure/error text: prefer the element body (full traceback), fall
     back to the ``message`` attribute. The traceback is distilled
     (:func:`distill_failure`) so serge is seeded the assert diff + asserted
-    tensors, not tens of KB of intermediate-tensor ``--showlocals`` noise."""
+    tensors, not tens of KB of intermediate-tensor ``--showlocals`` noise.
+
+    Message and body are distilled apart: pytest 9 cuts a long message mid-tensor,
+    and that unclosed literal would otherwise swallow the whole body."""
     body = (el.text or "").strip()
     msg = (el.get("message") or "").strip()
-    combined = f"{msg}\n{body}" if (body and msg and msg not in body) else (body or msg)
-    return distill_failure(combined)
+    parts = [msg, body] if (body and msg and msg not in body) else [body or msg]
+    return "\n".join(distill_failure(part) for part in parts)
 
 
 def parse_junit(path: str | None) -> dict[tuple[str, str], dict]:
