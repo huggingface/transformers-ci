@@ -573,7 +573,33 @@ class PriorAttemptsTest(unittest.TestCase):
             "head": {"ref": "serge/fix/itf-aaaaaaaaaaaa-1"},
         }
         prior = itf.classify_prior_attempts([pr], [self.FP], {t})
-        self.assertEqual(prior, itf.PriorAttempts())
+        self.assertEqual(prior, itf.PriorAttempts(related=(5,)))
+        self.assertEqual(itf.rejected_attempts_reason(prior, 1), "")
+
+    def test_related_leaves_out_merged_and_serge_retired_prs(self):
+        t = "tests/models/x/test_modeling_x.py::XIntegrationTest::test_a"
+        pr = {
+            "number": 5,
+            "state": "closed",
+            "created_at": "2026-12-01T00:00:00Z",
+            "body": f"<!-- serge-tests: {t} -->",
+            "head": {"ref": "serge/fix/itf-aaaaaaaaaaaa-1"},
+        }
+        merged = {**pr, "merged_at": "2026-12-02T00:00:00Z"}
+        retired = {**pr, "body": pr["body"] + itf.SERGE_CLOSE_MARKERS["superseded"]}
+        other = {**pr, "body": "<!-- serge-tests: tests/models/y/test_y.py::Y::b -->"}
+        for p in (merged, retired, other):
+            self.assertEqual(
+                itf.classify_prior_attempts([p], [self.FP], {t}), itf.PriorAttempts()
+            )
+
+    def test_exact_match_is_a_rejection_not_related(self):
+        t = "tests/models/x/test_modeling_x.py::XIntegrationTest::test_a"
+        pr = self._pr(5, "closed")
+        pr["body"] += f"\n<!-- serge-tests: {t} -->"
+        pr["head"] = {"ref": "serge/fix/itf-aaaaaaaaaaaa-1"}
+        prior = itf.classify_prior_attempts([pr], [self.FP], {t})
+        self.assertEqual(prior, itf.PriorAttempts(rejected=(5,)))
 
     def test_pre_rekey_closed_pr_keeps_its_rejection_by_test(self):
         """The 2026-10-12 parser fix changed most fingerprints; a PR closed
@@ -1155,6 +1181,19 @@ class PriorFeedbackTest(unittest.TestCase):
             prior, "huggingface/transformers", None, max_prs=2, fetch=fetch
         )
         self.assertEqual(asked, [13, 12])
+
+    def test_related_prs_fill_the_slots_rejections_leave(self):
+        asked = []
+
+        def fetch(repo, number, token):
+            asked.append(number)
+            return []
+
+        prior = itf.PriorAttempts(rejected=(11,), related=(20, 21))
+        itf.collect_prior_feedback(
+            prior, "huggingface/transformers", None, max_prs=2, fetch=fetch
+        )
+        self.assertEqual(asked, [11, 21])
 
     def test_a_group_with_no_rejection_makes_no_api_call(self):
         def fetch(repo, number, token):  # pragma: no cover - must not run
