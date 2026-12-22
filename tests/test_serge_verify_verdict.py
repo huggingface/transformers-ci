@@ -333,6 +333,83 @@ class MultiRunVerdictTest(unittest.TestCase):
         """One parsed report per run: ``per_run[i]`` = (outcome, detail)."""
         return [{(CLS, self.METHOD): {"outcome": o, "detail": d}} for o, d in per_run]
 
+    def test_failure_change_is_per_target_and_does_not_change_the_gate(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            oom = ("failed", "E   torch.OutOfMemoryError: CUDA out of memory")
+            # A rewritten pytest assert names its type only in the location line.
+            mismatch = (
+                "failed",
+                "E   assert 1 == 2\n\ntest_model.py:42: AssertionError",
+            )
+            base = _write(
+                tmp, "base.xml", {self.METHOD: oom, "test_tiny_generation": oom}
+            )
+            patch = tmp / "patch.xml"
+            xml = _suite({self.METHOD: mismatch, "test_tiny_generation": oom})
+            patch.write_text(
+                xml.replace(f'message="{mismatch[1]}"', 'message="assert 1 == 2"')
+            )
+            out = tmp / "verify-result.json"
+            rc = v.main(
+                [
+                    "--nodeids",
+                    f"{TS} {GEN}",
+                    "--baseline",
+                    *([base] * 5),
+                    "--patched",
+                    *([str(patch)] * 5),
+                    "--out",
+                    str(out),
+                ]
+            )
+            data = json.loads(out.read_text())
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["verdict"], "not_fixed")
+        changed, same = data["targeted"]
+        self.assertEqual(
+            changed["failure_changed"], "OutOfMemoryError → AssertionError"
+        )
+        self.assertNotIn("failure_changed", same)
+        self.assertEqual(data["tracebacks"][TS], mismatch[1])
+
+    def test_failure_change_uses_the_final_exception_not_a_chained_error(self):
+        baseline = self._runs([("error", "E   ImportError: unavailable")])
+        patched = self._runs(
+            [
+                (
+                    "failed",
+                    "E   ImportError: unavailable\nE   assert False\ntest_x.py:8: AssertionError",
+                )
+            ]
+        )
+        out = v.build_verdict([TS], baseline, patched)
+        self.assertEqual(
+            out["targeted"][0]["failure_changed"], "ImportError → AssertionError"
+        )
+        self.assertEqual(out["verdict"], "not_fixed")
+
+    def test_failure_change_requires_consistent_exceptions_on_both_trees(self):
+        oom = ("failed", "torch.OutOfMemoryError: allocation failed")
+        assertion = ("failed", "AssertionError: mismatch")
+        for other in (
+            oom,
+            ("failed", "unknown"),
+            ("missing", ""),
+            ("green", ""),
+            ("skipped", ""),
+        ):
+            for before, after in (
+                ([oom], [assertion, other]),
+                ([assertion, other], [oom]),
+            ):
+                with self.subTest(before=before, after=after):
+                    out = v.build_verdict([TS], self._runs(before), self._runs(after))
+                    self.assertNotIn("failure_changed", out["targeted"][0])
+
     def test_collect_gathers_every_run(self):
         runs = v._collect(self._runs([("failed", "a"), ("failed", "b")]), TS)
         self.assertEqual([r["outcome"] for r in runs], ["failed", "failed"])

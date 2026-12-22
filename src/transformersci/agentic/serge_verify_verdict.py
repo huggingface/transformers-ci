@@ -55,11 +55,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import xml.etree.ElementTree as ET
 
 from ..redact import redact
-from .integration_failure_triage import _OOM_PAT, oom_shape
+from .integration_failure_triage import _OOM_PAT, oom_shape, terminal_exception
 
 
 def nodeid_key(nodeid: str) -> tuple[str, str]:
@@ -246,6 +247,24 @@ def _first_detail(runs: list[dict]) -> str:
     return ""
 
 
+def _stable_exception(runs: list[dict]) -> str | None:
+    """Only report a change if each run on this tree failed the same way."""
+    exception = None
+    for run in runs:
+        if run["outcome"] not in ("failed", "error"):
+            return None
+        detail = run["detail"].strip()
+        # Rewritten asserts say "E   assert ..." rather than naming the
+        # exception. Prefer pytest's final location over any chained errors.
+        last_line = detail.rsplit("\n", 1)[-1]
+        location = re.search(r"\.py:\d+: (?:[\w.]+\.)?([A-Za-z_]\w*)$", last_line)
+        current = location[1] if location else terminal_exception(detail)[0]
+        if not current or (exception and current != exception):
+            return None
+        exception = current
+    return exception
+
+
 def build_verdict(
     nodeids: list[str],
     baseline: dict[tuple[str, str], dict] | list[dict[tuple[str, str], dict]],
@@ -277,13 +296,17 @@ def build_verdict(
         p_runs = _collect(patched, nodeid)
         b_outcomes = {r["outcome"] for r in b_runs}
         p_outcomes = {r["outcome"] for r in p_runs}
-        targeted.append(
-            {
-                "nodeid": nodeid,
-                "baseline": _summarize(b_runs),
-                "patched": _summarize(p_runs),
-            }
-        )
+        entry = {
+            "nodeid": nodeid,
+            "baseline": _summarize(b_runs),
+            "patched": _summarize(p_runs),
+        }
+        # Diagnostic only: getting past an OOM and hitting an assertion
+        # still fails the green-patched gate below.
+        before, after = _stable_exception(b_runs), _stable_exception(p_runs)
+        if before and after and before != after:
+            entry["failure_changed"] = f"{before} → {after}"
+        targeted.append(entry)
         # Baseline-red guard: the test must have been failing before the patch —
         # on EVERY run. Any green baseline run = flaky/self-healed.
         if "green" in b_outcomes:
