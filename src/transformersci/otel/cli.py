@@ -39,10 +39,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
 from collections.abc import Mapping, Sequence
+from pathlib import PurePosixPath
 from urllib.parse import urlparse
 
 from transformersci.runners import runner_resource_attributes
@@ -404,6 +406,17 @@ def job_run_id(env: Mapping[str, str], provider: str, job: str) -> str | None:
     return None
 
 
+def github_workflow_caller(env: Mapping[str, str]) -> str:
+    """Identify the top-level caller by workflow filename, not display name."""
+    workflow_ref = env.get("GITHUB_WORKFLOW_REF", "")
+    workflow_file = PurePosixPath(workflow_ref.partition("@")[0])
+    if workflow_file.suffix in (".yml", ".yaml"):
+        name = workflow_file.stem
+    else:
+        name = env.get("GITHUB_WORKFLOW", "")
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "unknown"
+
+
 def build_resource_attributes(
     env: Mapping[str, str],
     provider: str,
@@ -428,6 +441,8 @@ def build_resource_attributes(
         attributes = [
             "deployment.environment=ci",
             "transformers.test.provider=github_actions",
+            f"transformers.test.ci_github_event={env.get('GITHUB_EVENT_NAME') or 'unknown'}",
+            f"transformers.test.ci_caller={github_workflow_caller(env)}",
             f"transformers.test.job={job}",
             f"cicd.pipeline.run.id={resolved_run_id or env.get('GITHUB_RUN_ID', 'unknown')}",
             f"cicd.pipeline.task.name={env.get('GITHUB_JOB', 'unknown')}",
@@ -456,6 +471,8 @@ def build_resource_attributes(
         attributes = [
             "deployment.environment=ci",
             "transformers.test.provider=circleci",
+            "transformers.test.ci_github_event=unknown",
+            "transformers.test.ci_caller=circleci",
             f"transformers.test.job={job}",
             f"cicd.pipeline.run.id={resolved_run_id or env.get('CIRCLE_WORKFLOW_ID', 'unknown')}",
             f"cicd.pipeline.task.name={env.get('CIRCLE_JOB', 'unknown')}",
@@ -480,6 +497,8 @@ def build_resource_attributes(
     attributes = [
         "deployment.environment=local",
         f"transformers.test.provider={LOCAL_PROVIDER}",
+        "transformers.test.ci_github_event=unknown",
+        f"transformers.test.ci_caller={LOCAL_PROVIDER}",
         f"transformers.test.job={job}",
     ]
     resolved_run_id = workflow_run_id(env, LOCAL_PROVIDER)
