@@ -496,6 +496,15 @@ class DistillFailureTest(unittest.TestCase):
         text = "RuntimeError: CUDA out of memory.\n  File 'x.py', line 5, in f\n"
         self.assertEqual(v.distill_failure(text), text)
 
+    def test_message_cut_mid_tensor_does_not_swallow_the_body(self):
+        cut = "not close!\n1st argument = tensor([[1.0, 2.0,\n[+7 more lines]"
+        el = v.ET.Element("failure", message=cut)
+        el.text = (
+            "x" * 5000 + "\nE   2nd argument = tensor([[3.5]])\nt.py:9: AssertionError"
+        )
+        self.assertTrue(v._detail(el).endswith("t.py:9: AssertionError"))
+        self.assertIn("2nd argument = tensor([[3.5]])", v._detail(el))
+
     def test_detail_distills_from_junit(self):
         huge = self._huge_tensor()
         xml = (
