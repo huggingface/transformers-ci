@@ -246,6 +246,8 @@ def test_mark_chunks_and_never_raises():
 
 def test_mark_dispatched_links_the_open_pr_else_the_task(monkeypatch):
     marks = []
+    monkeypatch.setattr(itf, "mint_serge_oidc_token", lambda: None)
+    monkeypatch.setattr(itf, "poll_serge_task", lambda *a, **k: {"status": "running"})
     monkeypatch.setattr(ds, "mark", lambda *a, **k: marks.append((a, k)) or a[3])
     t1 = {
         "kind": "model_failures",
@@ -319,3 +321,52 @@ def test_mark_does_not_retry_a_401_the_fresh_bearer_cannot_fix():
         ds.mark("http://s", "tok", "start", tests, post=post, mint=lambda: None) == []
     )
     assert calls == ["tok"]
+
+
+def test_mark_dispatched_leaves_tests_free_when_the_task_ended_without_a_pr(
+    monkeypatch, capsys
+):
+    status = {
+        "j-nofix": {"status": "no_fix"},
+        "j-error": {"status": "error"},
+        "j-running": {"status": "running"},
+        "j-unknown": {},
+        "j-published": {"status": "published"},
+        "j-haspr": {"status": "no_fix"},
+    }
+    marks, polls = [], []
+    monkeypatch.setattr(ds, "mark", lambda *a, **k: marks.append((a, k)) or a[3])
+    monkeypatch.setattr(itf, "mint_serge_oidc_token", lambda: "fresh")
+
+    def poll(serge_url, token, repo, job_id):
+        polls.append((token, job_id))
+        return status[job_id]
+
+    monkeypatch.setattr(itf, "poll_serge_task", poll)
+    targets = [
+        {
+            "kind": "model_failures",
+            "label": job,
+            "failures": [{"test": f"tests/{job}.py::x", "gpu": "single"}],
+        }
+        for job in status
+    ]
+    fps = [itf.target_fingerprint(t) for t in targets]
+    itf.mark_dispatched(
+        targets,
+        dict(zip(fps, status)),
+        {fps[-1]: 7},
+        "huggingface/transformers",
+        "https://serge.huggingface.tech",
+        "old",
+    )
+    assert [a[3][0] for a, _ in marks] == [
+        "tests/j-running.py::x",
+        "tests/j-unknown.py::x",
+        "tests/j-published.py::x",
+        "tests/j-haspr.py::x",
+    ]
+    assert {a[1] for a, _ in marks} == {"fresh"}
+    # A group with an open PR is marked without asking Serge.
+    assert polls == [("fresh", job) for job in list(status)[:-1]]
+    assert "marked 4 test(s) as Serge's; left 2 free" in capsys.readouterr().out
