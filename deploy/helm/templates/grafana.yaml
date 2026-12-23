@@ -354,6 +354,12 @@ data:
 
     [query_history]
     enabled = false
+
+    # SQL expressions are reachable by anonymous Viewers through the datasource
+    # proxy and carry CVE-2026-142621 (RCE in the Grafana process). Nothing in
+    # this stack queries them, so keep the toggle off even on patched versions.
+    [feature_toggles]
+    sqlExpressions = false
 ---
 apiVersion: v1
 kind: ConfigMap
