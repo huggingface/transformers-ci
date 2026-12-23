@@ -21,6 +21,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -263,9 +264,18 @@ def mark(
     url: str = "",
     number: int | None = None,
     post: Callable[..., dict] = post_work,
+    mint: Callable[[], str | None] | None = None,
 ) -> list[str]:
-    """Best-effort: the tests the dashboard took, [] on any failure (logged)."""
+    """Best-effort: the tests the dashboard took, [] on any failure (logged).
+
+    The nightly marks its picks after dispatching them, hours after it minted
+    its OIDC bearer, which lives for minutes: on 2026-12-11 every mark came
+    back 401. So, like ``serge_dispatch.dispatch_to_serge``, a 401 re-mints
+    once and the fresh bearer serves the remaining chunks."""
+    if mint is None:
+        from .serge_dispatch import mint_serge_oidc_token as mint
     done: list[str] = []
+    reminted = False
     for start in range(0, len(tests), 100):
         chunk = tests[start : start + 100]
         body: dict = {"action": action, "tests": chunk}
@@ -274,7 +284,17 @@ def mark(
         if number is not None:
             body["number"] = number
         try:
-            done += post(serge_url, token, body).get("done") or []
+            try:
+                done += post(serge_url, token, body).get("done") or []
+            except HTTPError as exc:
+                if exc.code != 401 or reminted:
+                    raise
+                reminted = True
+                fresh = mint()
+                if not fresh or fresh == token:
+                    raise
+                token = fresh
+                done += post(serge_url, token, body).get("done") or []
         except Exception as exc:  # noqa: BLE001 — marking never costs the run
             print(
                 f"      warning: could not {action} {len(chunk)} Fix failures "
