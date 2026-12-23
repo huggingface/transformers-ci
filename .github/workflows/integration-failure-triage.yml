@@ -202,6 +202,10 @@ jobs:
           # (retire_serge_prs). Set the variable to 0 on the caller repo to stop it.
           ITF_CLOSE_STALE_PRS: ${{ vars.ITF_CLOSE_STALE_PRS || '1' }}
           ITF_STALE_QUIET_DAYS: ${{ vars.ITF_STALE_QUIET_DAYS || '3' }}
+          # Ask one maintainer to review each new Serge PR, picked from who
+          # reviewed the model's recent PRs (pick_reviewer.py). Set the variable
+          # to 0 on the caller repo to stop it.
+          ITF_PICK_REVIEWERS: ${{ vars.ITF_PICK_REVIEWERS || '1' }}
           SERGE_OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
           GITHUB_TOKEN: ${{ github.token }}
           # Hand the tracking issue to a human and (by default) auto-close the

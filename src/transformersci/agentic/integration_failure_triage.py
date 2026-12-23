@@ -90,7 +90,7 @@ from .github_api import (
     match_pr,
     update_issue_body,
 )
-from . import dashboard_source
+from . import dashboard_source, pick_reviewer
 from . import pr_evidence
 from .relore_claims import superseded_by_human_reason
 from . import prometheus_api
@@ -4674,7 +4674,8 @@ def regression_reviewers(target: dict | None) -> list[str]:
     the one person who knows what the change was meant to do — so a fix PR
     touching it should land in their queue instead of waiting to be noticed.
     Groups with no attribution (``model_failures``, an unconverged bisect) yield
-    ``[]`` and the PR keeps whatever the repo's own reviewer routing decides.
+    ``[]``; :func:`build_task_payload` then asks the person
+    :mod:`transformersci.agentic.pick_reviewer` chose from the model's history.
 
     The dataset groups records by author login (``ArthurZucker``; ``"null"`` for
     unattributed, already mapped to ``None`` upstream), so no API lookup is
@@ -4710,7 +4711,8 @@ def build_task_payload(
     block; the trunk alone when no ``target`` is given).
 
     When CI's bisect pinned the regression to a commit, its author is requested
-    as a reviewer on the PR Serge opens — see :func:`regression_reviewers`.
+    as a reviewer on the PR Serge opens — see :func:`regression_reviewers`. Else
+    it is ``target["reviewer"]``, when one was picked.
 
     ``grafana_url`` (default: ``$ITF_GRAFANA_URL``) turns each failing test into a
     per-test dashboard link in the PR body. Serge holds no Grafana config of its
@@ -4735,7 +4737,8 @@ def build_task_payload(
         notify_pr_created=notify_pr_created,
         notify_task_finished=notify_task_finished,
         test_links=pr_evidence.test_links(grafana_url, node_ids),
-        reviewers=regression_reviewers(target),
+        reviewers=regression_reviewers(target)
+        or [r for r in [(target or {}).get("reviewer")] if r],
         auto_merge=auto_merge_requested(target, existing_pr=existing_pr),
     )
 
@@ -5825,6 +5828,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"changed file(s) -> {what}",
                 flush=True,
             )
+
+    # Serge requests reviewers on new PRs only, and a blamed author comes first.
+    if _env_bool("ITF_PICK_REVIEWERS", False):
+        pick_reviewer.assign(
+            [
+                t
+                for t in targets
+                if not existing_prs.get(target_fingerprint(t))
+                and not regression_reviewers(t)
+            ],
+            repo=args.repo,
+            serge_pulls=[p for p in recent_pulls if is_itf_pr(p)],
+        )
 
     run_key = window[-1] if window else "unknown"
     issue_title = f"[serge] integration failure triage - {run_key}"

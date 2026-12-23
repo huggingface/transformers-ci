@@ -3251,8 +3251,7 @@ class RegressionReviewerTest(unittest.TestCase):
 
     def test_unattributed_groups_request_nobody(self):
         # A `model_failures` group has no cluster, and an unconverged bisect
-        # leaves the author null — the PR then keeps whatever the repo's own
-        # reviewer routing decides.
+        # leaves the author null. pick_reviewer may still have chosen someone.
         for target in (
             _target("output_mismatch"),
             self._clustered(None),
