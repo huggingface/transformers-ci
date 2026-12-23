@@ -5450,8 +5450,14 @@ def mark_dispatched(
     token: str,
 ) -> None:
     """After dispatching: each accepted group's tests show "Serge is on it" on
-    Fix failures, linked to its open PR, else to its serge task."""
-    marked = 0
+    Fix failures, linked to its open PR, else to its serge task.
+
+    Dispatch waits for the tasks, so most have ended by now. A task that ended
+    without a PR is skipped: nobody is on those tests, and the mark would keep
+    people off them until the next nightly drops it. An unreadable status counts
+    as still running."""
+    marked = ended = 0
+    token = mint_serge_oidc_token() or token
     for target in targets:
         fingerprint = target_fingerprint(target)
         job_id = job_ids.get(fingerprint)
@@ -5459,6 +5465,11 @@ def mark_dispatched(
             continue
         tests = sorted({f["test"] for f in target.get("failures") or []})
         number = existing_prs.get(fingerprint)
+        if not number:
+            status = poll_serge_task(serge_url, token, repo, job_id).get("status")
+            if status in _SERGE_TERMINAL_STATUSES - {"published"}:
+                ended += len(tests)
+                continue
         url = (
             f"https://github.com/{repo}/pull/{number}"
             if number
@@ -5470,7 +5481,11 @@ def mark_dispatched(
             )
         )
     if job_ids:
-        print(f"      Fix failures: marked {marked} test(s) as Serge's", flush=True)
+        print(
+            f"      Fix failures: marked {marked} test(s) as Serge's; left {ended} "
+            "free, their task ended without a PR",
+            flush=True,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5943,9 +5958,10 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     if page is not None:
-        mark_dispatched(
-            targets, job_ids, existing_prs, args.repo, args.serge_url, token
-        )
+        # Listed again: the PRs this run's tasks opened are not in existing_prs.
+        opened = resolve_existing_prs(targets, list_open_pulls(args.repo, gh_token))
+        current_prs = existing_prs | {fp: pr for fp, pr in opened.items() if pr}
+        mark_dispatched(targets, job_ids, current_prs, args.repo, args.serge_url, token)
     # Refresh the tracking-issue table in place as Serge runs, so it doesn't sit
     # all-"(pending)": PRs link when opened, and Serge's status (polled with the
     # OIDC token) marks no_fix/error groups that open no PR. A run where every
