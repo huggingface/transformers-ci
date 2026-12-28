@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import gzip
 import copy
+import errno
 import hashlib
 import html
 import json
@@ -56,7 +57,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -5644,6 +5645,38 @@ def _process_resident_bytes() -> int | None:
         return None
 
 
+def _run_store_metric_lines() -> list[str]:
+    """Run-store write failures and the volume's free space (alerted on)."""
+    lines = [
+        "# HELP pytest_trace_exporter_run_store_write_errors_total Run-store writes that failed, by errno (the run keeps a partial /run list).",
+        "# TYPE pytest_trace_exporter_run_store_write_errors_total counter",
+    ]
+    with _run_store_write_errors_lock:
+        errors = sorted(_run_store_write_errors.items())
+    for reason, count in errors:
+        lines.append(
+            f'pytest_trace_exporter_run_store_write_errors_total{{reason="{reason}"}} {count}'
+        )
+    directory = _run_store_dir()
+    if not directory:
+        return lines
+    try:
+        stat = os.statvfs(directory)
+    except OSError:
+        return lines
+    lines.extend(
+        [
+            "# HELP pytest_trace_exporter_run_store_size_bytes Size of the run-store volume.",
+            "# TYPE pytest_trace_exporter_run_store_size_bytes gauge",
+            f"pytest_trace_exporter_run_store_size_bytes {stat.f_blocks * stat.f_frsize}",
+            "# HELP pytest_trace_exporter_run_store_free_bytes Space left on the run-store volume for the exporter.",
+            "# TYPE pytest_trace_exporter_run_store_free_bytes gauge",
+            f"pytest_trace_exporter_run_store_free_bytes {stat.f_bavail * stat.f_frsize}",
+        ]
+    )
+    return lines
+
+
 def _exporter_self_metric_lines(render_seconds: float) -> list[str]:
     """Self-observability metrics for the exporter itself (speed, throughput,
     memory) — surfaced on the CI stack-health dashboard."""
@@ -5684,6 +5717,7 @@ def _exporter_self_metric_lines(render_seconds: float) -> list[str]:
         lines.append(
             f'pytest_trace_exporter_trace_fetch_errors_total{{reason="{reason}"}} {count}'
         )
+    lines.extend(_run_store_metric_lines())
     rss = _process_resident_bytes()
     if rss is not None:
         lines.extend(
@@ -7505,6 +7539,44 @@ def _load_run_store(run_id: str, directory: str) -> dict:
 
 _mic_store_lock = threading.Lock()
 
+# Run-store writes that failed, by errno name. A write failure used to be
+# swallowed whole: on 2026-12-17 the 30Gi volume was full (ENOSPC) for about a
+# week, every union merge failed, and /run served each run's first partial
+# snapshot (a failing test missing from its job's list) with nothing in the logs.
+_run_store_write_errors: Counter[str] = Counter()
+_run_store_write_errors_lock = threading.Lock()
+_RUN_STORE_WRITE_ERROR_LOG_SECONDS = 600.0
+_last_run_store_write_error_log = 0.0
+
+
+def _note_run_store_write_error(error: OSError, tmp: str | None) -> None:
+    """Count a failed run-store write, drop its partial temp file, and log it
+    at most once per ten minutes (a full disk fails every merge of every render)."""
+    global _last_run_store_write_error_log
+    if tmp:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    reason = errno.errorcode.get(error.errno or 0, "other")
+    now = time.monotonic()
+    with _run_store_write_errors_lock:
+        _run_store_write_errors[reason] += 1
+        total = sum(_run_store_write_errors.values())
+        due = (
+            now - _last_run_store_write_error_log >= _RUN_STORE_WRITE_ERROR_LOG_SECONDS
+            or total == 1
+        )
+        if due:
+            _last_run_store_write_error_log = now
+    if due:
+        print(
+            f"[pytest-trace-exporter] run store write failed ({reason}, "
+            f"{total} since start): {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
 
 def _persist_mic_rows(run_id: str, rows, directory: str) -> None:
     mic_rows = [
@@ -7515,6 +7587,7 @@ def _persist_mic_rows(run_id: str, rows, directory: str) -> None:
     ]
     if not mic_rows:
         return
+    tmp = None
     try:
         with _mic_store_lock:
             # Retain recovered metadata when the main run store still carries
@@ -7534,8 +7607,9 @@ def _persist_mic_rows(run_id: str, rows, directory: str) -> None:
                     ).encode()
                 )
             os.replace(tmp, path)
-    except OSError:
-        pass  # A MIC page cache failure must not interrupt the main run store.
+    except OSError as error:
+        # A MIC page cache failure must not interrupt the main run store.
+        _note_run_store_write_error(error, tmp)
 
 
 def persist_run_rows(
@@ -7565,6 +7639,7 @@ def persist_run_rows(
     directory = _run_store_dir() if directory is None else directory
     if not directory or not run_id:
         return
+    tmp = None
     try:
         os.makedirs(directory, exist_ok=True)
         existing = _load_run_store(run_id, directory)
@@ -7622,8 +7697,8 @@ def persist_run_rows(
         _update_run_store_counts(
             run_id, iter(merged.values()), failed_traces=merged_failed
         )
-    except OSError:
-        pass
+    except OSError as error:
+        _note_run_store_write_error(error, tmp)
 
 
 def load_run_rows(
@@ -7742,11 +7817,15 @@ def prune_run_store(
     except OSError:
         return 0
     for name in names:
-        if not name.endswith(".json.gz"):
+        # A write that died before its os.replace leaves ``<run>.json.gz.<pid>.tmp``;
+        # nothing reads those, so they go once they are clearly abandoned.
+        is_tmp = name.endswith(".tmp") and ".json.gz." in name
+        if not name.endswith(".json.gz") and not is_tmp:
             continue
         path = os.path.join(directory, name)
+        max_age = _RUN_STORE_TMP_MAX_AGE_SECONDS if is_tmp else max_age_seconds
         try:
-            if now - os.path.getmtime(path) > max_age_seconds:
+            if now - os.path.getmtime(path) > max_age:
                 os.remove(path)
                 removed += 1
         except OSError:
@@ -7755,6 +7834,7 @@ def prune_run_store(
 
 
 _RUN_STORE_PRUNE_INTERVAL_SECONDS = 3600.0
+_RUN_STORE_TMP_MAX_AGE_SECONDS = 3600.0
 _last_run_store_prune = 0.0
 _run_store_prune_lock = threading.Lock()
 
