@@ -113,9 +113,28 @@ background:var(--panel);border:1px solid var(--line);border-radius:6px;box-shado
 .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--line)}
 .modal .mf a,.modal .mf button{border:1px solid var(--line);border-radius:4px;padding:5px 14px;font:600 12px Inter,system-ui,sans-serif;cursor:pointer;background:transparent;color:var(--fg)}
 .modal .mf a{background:var(--sel);border-color:var(--sel);color:#fff;text-decoration:none}
+.sum{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:8px 28px;padding:10px 12px 12px}
+@media (max-width:900px){.sum{grid-template-columns:minmax(0,1fr)}}
+.sum h3{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--strong)}.sum h3 .sub{font-weight:400;margin-left:6px}
+.cause{display:grid;grid-template-columns:minmax(0,21em) minmax(40px,1fr) 2.5em;gap:10px;align-items:center;width:100%;padding:3px 6px;margin-left:-6px;border:0;border-radius:3px;background:transparent;color:var(--fg);font:12px Inter,system-ui,sans-serif;text-align:left;cursor:pointer}
+.cause:hover{background:var(--hover)}.cause[aria-pressed=true]{background:var(--sel);color:#fff}
+.cause .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cause .num{text-align:right}
+.cause .bar{height:10px}.cause .bar i{display:block;height:100%;min-width:2px;border-radius:0 2px 2px 0;background:var(--cpu)}.cause[aria-pressed=true] .bar i{background:#fff}
+.nums{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 16px;margin-bottom:12px}
+.nums b{display:block;font-size:20px;line-height:1.2;font-weight:600;color:var(--strong);font-variant-numeric:tabular-nums}.nums span{color:var(--muted);font-size:12px}
+.since{display:flex;flex-wrap:wrap;gap:6px}.since .act[aria-pressed=true]{background:var(--sel);color:#fff}
+.chip[hidden]{display:none}
 </style>
 </head>
 <body>
+<details class="panel" id="summary" open hidden>
+  <summary class="ph"><h2>Sticky failures at a glance</h2><span class="sub" id="sum-scope"></span></summary>
+  <div class="sum">
+    <div><h3>By cause<span class="sub" id="sum-pending"></span></h3><div id="causes"></div></div>
+    <div><div class="nums" id="nums"></div>
+      <h3 title="Three or more tests of one model that first failed on the same day of this window">Started failing together</h3><div class="since" id="since"></div></div>
+  </div>
+</details>
 <div class="panel">
   <div class="ph"><h2>Failures to tackle</h2>
     <span class="seg" id="cat"></span>
@@ -127,6 +146,7 @@ background:var(--panel);border:1px solid var(--line);border-radius:6px;box-shado
     <span class="ctl"><span class="lbl">Days</span><span class="seg" id="days"><button data-v="7">7</button><button data-v="14">14</button><button data-v="30">30</button></span></span>
     <span class="ctl"><span class="lbl">Group by</span><span class="seg" id="group"><button data-v="none">None</button><button data-v="model" aria-pressed="true">Model</button><button data-v="test">Test</button><button data-v="function">Function</button><button data-v="test_model">Test + Model</button><button data-v="error">Error</button></span></span>
     <span class="ctl"><span class="lbl">Sort</span><span class="seg" id="sort"><button data-v="importance" aria-pressed="true" title="Most important models first: IMPORTANT_MODELS plus the Hub's most downloaded and trending models. ★ = top 25">Importance</button><button data-v="fails" title="Most failing runs first">Failures</button><button data-v="alpha" title="Alphabetical by name">A–Z</button></span></span>
+    <button type="button" class="act chip" id="cause-chip" hidden title="Show every cause"></button>
     <button type="button" class="fold" id="fold" hidden></button>
     <input class="search" id="q" type="search" placeholder="Search model, test or job" aria-label="Search">
   </div>

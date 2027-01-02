@@ -99,6 +99,7 @@ from transformersci.otel import pr_ci_view
 from transformersci.otel import claims
 from transformersci.otel import branch_runs
 from transformersci.otel import probable_fix
+from transformersci.otel import failure_causes
 from transformersci.otel import project_health
 from transformersci.benchmarks import bisect as benchmark_bisect
 from transformersci.benchmarks import page as benchmark_page
@@ -6396,6 +6397,52 @@ def _ensure_claim_refresher() -> None:
     threading.Thread(target=loop, name="claim-refresh", daemon=True).start()
 
 
+_cause_reader_lock = threading.Lock()
+_cause_reader_started = False
+# Between two trace reads, and when there is nothing to read.
+CAUSE_READ_PAUSE_SECONDS = 0.5
+CAUSE_IDLE_SECONDS = 15.0
+
+
+def _failure_messages(trace_id: str) -> dict[str, str] | None:
+    """The failing tests of one transformers trace, with their messages."""
+    trace = get_trace(normalize_trace_id(trace_id))
+    if not trace or trace_repository(trace) != related_issues.REPOSITORY:
+        return None
+    messages: dict[str, str] = {}
+    for detail in extract_failure_details(trace):
+        messages.setdefault(detail["test_nodeid"], detail["exception_message"])
+    return messages
+
+
+def _ensure_cause_reader() -> None:
+    """Sort sticky failures by cause in the background (failure_causes).
+
+    Started by the first Project health request. One trace at a time: the page
+    never waits for it, and shows how many tests are left to read.
+    """
+    global _cause_reader_started
+    with _cause_reader_lock:
+        if _cause_reader_started:
+            return
+        _cause_reader_started = True
+
+    def loop() -> None:
+        while True:
+            busy = False
+            try:
+                busy = failure_causes.store().read_next(_failure_messages)
+            except Exception as exc:  # never let the loop die
+                print(
+                    f"[pytest-trace-exporter] cause reader failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(CAUSE_READ_PAUSE_SECONDS if busy else CAUSE_IDLE_SECONDS)
+
+    threading.Thread(target=loop, name="failure-causes", daemon=True).start()
+
+
 _fix_index_lock = threading.Lock()
 _fix_index_started = False
 
@@ -10896,6 +10943,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
                         if fix:
                             row["fix"] = fix
                     body["fix_index_at"] = probable_fix.index_built_at()
+                    failure_causes.store().want(body["rows"])
                 elif path == "/project-health/events":
                     body = project_health.build_events(
                         _prometheus_vector, _github_graphql, now=time.time(), days=days
@@ -10922,6 +10970,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
         if path == "/project-health/rows":
             _ensure_claim_refresher()
             _ensure_fix_index()
+            _ensure_cause_reader()
             # Claims change by the second (someone just clicked New issue), so
             # they are joined per request, never cached with the rows.
             live = json.dumps(claims.store().snapshot(), separators=(",", ":"))
@@ -10930,12 +10979,17 @@ class MetricsHandler(BaseHTTPRequestHandler):
             ranking = json.dumps(
                 model_importance.current(_github_api_get), separators=(",", ":")
             )
+            causes = json.dumps(
+                failure_causes.store().snapshot(), separators=(",", ":")
+            )
             payload = (
                 payload[:-1]
                 + b',"claims":'
                 + live.encode()
                 + b',"importance":'
                 + ranking.encode()
+                + b',"causes":'
+                + causes.encode()
                 + b"}"
             )
         self._send(200, JSON_CONTENT_TYPE, payload, cache_control="no-store")
