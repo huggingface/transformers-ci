@@ -11,9 +11,12 @@
   const params = new URLSearchParams(location.search);
   const state = {
     days: [7, 14, 30].includes(Number(params.get('days'))) ? Number(params.get('days')) : 14,
-    cat: 'all', runner: 'all', sticky: true, q: '', group: 'model', sort: 'importance', unclaimed: true, mine: false, fix: false,
+    cat: 'all', runner: 'all', sticky: true, q: '', group: 'model', sort: 'importance', unclaimed: true, mine: false, fix: false, cause: '',
   };
   let rows = [], generatedAt = 0, claims = {}, me = '', fixIndexAt = 0;
+  // nodeid -> cause group of a sticky failure (failure_causes.py), filled in the
+  // background: a test that is missing has not been read yet.
+  let causes = {};
   // Model importance (model_importance.json): rank 1 is the most important.
   let importance = {top: 0, models: {}};
   // Every action drafts with the LLM, which costs money: signed out (or not
@@ -57,13 +60,15 @@
   }
 
   // ``anyClaim``: ignore Unclaimed only / Mine only (a batch keeps its taken tests).
-  function visible(anyClaim = false) {
-    const q = state.q;
+  // ``summary``: ignore the cause and the search, which the summary itself sets.
+  function visible(anyClaim = false, summary = false) {
+    const q = summary ? '' : state.q;
     const base = rows.filter(row => (state.runner === 'all' || row.runner === state.runner)
       && (!state.sticky || row.sticky)
       && (anyClaim || !state.unclaimed || ['free', 'open', 'closed'].includes(claimState(row)))
       && (anyClaim || !state.mine || claims[row.nodeid]?.login === me)
       && (!state.fix || hasProbableFix(row))
+      && (summary || !state.cause || (row.sticky && row.category === 'failure' && causes[row.nodeid] === state.cause))
       && (!q || `${row.model} ${row.nodeid} ${row.job} ${row.signal}`.toLowerCase().includes(q)));
     return {base, shown: base.filter(row => state.cat === 'all' || row.category === state.cat)};
   }
@@ -328,6 +333,57 @@
     return buttons.length ? `<tr class="pk"><td colspan="7"><span class="lbl">Work on a batch:</span>${buttons.join('')}</td></tr>` : '';
   }
 
+  // ---- summary -------------------------------------------------------------
+  // What the sticky failures have in common, over the rows the table's filters
+  // keep. Everything but the cause is counted here, from the rows.
+  const TOGETHER = 3;  // tests of one model, same first day
+  function drawSummary() {
+    const sticky = visible(false, true).base.filter(row => row.category === 'failure' && row.sticky);
+    $('summary').hidden = !rows.length;
+    const scope = [state.runner === 'all' ? '' : state.runner, state.unclaimed ? 'unclaimed' : '', state.mine ? 'mine' : '', state.fix ? 'with a probable fix' : ''].filter(Boolean);
+    $('sum-scope').textContent = `last ${state.days} days${scope.length ? ` · ${scope.join(', ')}` : ''}`;
+
+    const counts = new Map();
+    for (const row of sticky) {
+      const cause = causes[row.nodeid];
+      if (cause) counts.set(cause, (counts.get(cause) || 0) + 1);
+    }
+    const unread = sticky.filter(row => !causes[row.nodeid]).length;
+    $('sum-pending').textContent = unread ? `reading errors, ${unread} of ${sticky.length} left` : '';
+    if (state.cause && !counts.has(state.cause)) counts.set(state.cause, 0);
+    const list = [...counts].sort((a, b) => (a[0] === 'Other') - (b[0] === 'Other') || b[1] - a[1] || a[0].localeCompare(b[0]));
+    const most = Math.max(1, ...counts.values());
+    $('causes').innerHTML = list.map(([cause, count]) =>
+      `<button type="button" class="cause" data-cause="${esc(cause)}" aria-pressed="${state.cause === cause}" title="${esc(cause)}: show only these"><span class="name">${esc(cause)}</span><span class="bar"><i style="width:${100 * count / most}%"></i></span><span class="num">${count}</span></button>`).join('')
+      || `<span class="sub">${unread ? '' : 'No sticky failures here.'}</span>`;
+
+    const models = new Set(sticky.map(row => row.model)).size;
+    const everyDay = sticky.filter(row => row.bad_days >= state.days - 1).length;
+    const fixable = sticky.filter(hasProbableFix).length;
+    const notFixed = sticky.filter(row => row.fix?.verdict === 'merged_before').length;
+    $('nums').innerHTML = [
+      [sticky.length, `sticky failures in ${models} model${models === 1 ? '' : 's'}`, ''],
+      [everyDay, 'failed nearly every day', 'At most one day of the window without a failure (today is partial)'],
+      [fixIndexAt ? fixable : '…', 'with a probable fix', 'An open PR, or one merged after the last failure, that changes the test file and names the model'],
+      [fixIndexAt ? notFixed : '…', 'still failing after a PR', 'A PR that changes the test file and names the model was merged, and the test failed after that'],
+    ].map(([value, label, title]) => `<div${title ? ` title="${esc(title)}"` : ''}><b>${value}</b><span>${label}</span></div>`).join('');
+
+    // A model whose tests all start on one day points at one change. The first
+    // two days are left out: those tests may have been failing before.
+    const together = new Map();
+    for (const row of sticky) {
+      const first = row.days.findIndex(Boolean);
+      if (first < 2) continue;
+      const key = `${first}|${row.model}`;
+      if (!together.has(key)) together.set(key, {first, model: row.model, count: 0});
+      together.get(key).count++;
+    }
+    $('since').innerHTML = [...together.values()].filter(group => group.count >= TOGETHER)
+      .sort((a, b) => b.count - a.count || b.first - a.first).slice(0, 6)
+      .map(({first, model, count}) => `<button type="button" class="act" data-model="${esc(model)}" aria-pressed="${state.q === model.toLowerCase()}" title="Search the table for ${esc(model)}">${esc(model)} · ${count} tests since ${dayLabel(rowsFirstDay + first * DAY)}</button>`).join('')
+      || '<span class="sub">No group of 3 or more in this window.</span>';
+  }
+
   const FOLD_PATHS = {
     collapse: 'M4.5 2.5L8 6l3.5-3.5M4.5 13.5L8 10l3.5 3.5',
     expand: 'M4.5 6L8 2.5 11.5 6M4.5 10L8 13.5 11.5 10',
@@ -346,6 +402,9 @@
     const visibleRows = visible();
     const base = visibleRows.base, shown = sortRows(visibleRows.shown);
     drawCategories(base);
+    drawSummary();
+    $('cause-chip').hidden = !state.cause;
+    $('cause-chip').textContent = `${state.cause} ✕`;
     $('days-head').textContent = `Last ${state.days} days`;
     $('rows').innerHTML = (state.group === 'none' ? shown.map(rowHtml).join('') : groupedHtml(shown))
       || `<tr><td colspan="7" class="state">${rows.length ? 'Nothing matches these filters.' : 'No failures on main in this window.'}</td></tr>`;
@@ -365,6 +424,7 @@
       // Right after an update the fix index is still building: look again soon.
       if (!fixIndexAt) setTimeout(() => loadRows(true), 10000);
       claims = data.claims || {};
+      causes = data.causes || {};
       drawRows();
     } catch (error) {
       if (quiet) return;
@@ -547,6 +607,16 @@
     if (groupNames.some(name => openGroups.has(name))) openGroups.clear();
     else groupNames.forEach(name => openGroups.add(name));
     drawRows();
+  });
+  const setCause = cause => { state.cause = state.cause === cause ? '' : cause; drawRows(); };
+  $('causes').addEventListener('click', event => {
+    const button = event.target.closest('button'); if (button) setCause(button.dataset.cause);
+  });
+  $('cause-chip').addEventListener('click', () => setCause(state.cause));
+  $('since').addEventListener('click', event => {
+    const button = event.target.closest('button'); if (!button) return;
+    const model = button.dataset.model.toLowerCase();
+    state.q = state.q === model ? '' : model; $('q').value = state.q; drawRows();
   });
   $('unclaimed-only').addEventListener('change', event => { state.unclaimed = event.target.checked; drawRows(); });
   $('mine-only').addEventListener('change', event => { state.mine = event.target.checked; drawRows(); });
